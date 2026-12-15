@@ -35,6 +35,7 @@ class ContextualTranslation : public PrefetchTranslation {
   string input_;
   string preceding_text_;
   Grammar* grammar_;
+  bool first_batch_ = true;
   bool group_by_type_;  // whether to group candidates by type
 };
 
