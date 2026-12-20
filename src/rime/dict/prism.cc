@@ -5,8 +5,9 @@
 // 2011-05-16 Zou Xu <zouivex@gmail.com>
 // 2012-01-26 GONG Chen <chen.sst@gmail.com>  spelling algebra support
 //
+#include <algorithm>
+#include <array>
 #include <cfloat>
-#include <cstdlib>
 #include <cstring>
 #include <queue>
 
@@ -35,14 +36,13 @@ const char kPrismFormat[] = "Rime::Prism/5.0";
 const double kPrismFormatVersion = 5.0;
 
 const char kPrismFormatPrefix[] = "Rime::Prism/";
-const size_t kPrismFormatPrefixLen = sizeof(kPrismFormatPrefix) - 1;
 
 const char kDefaultAlphabet[] = "abcdefghijklmnopqrstuvwxyz";
 
 SpellingAccessor::SpellingAccessor(prism::SpellingMap* spelling_map,
                                    SyllableId spelling_id)
     : spelling_id_(spelling_id), iter_(nullptr), end_(nullptr) {
-  if (spelling_map &&
+  if (spelling_map && spelling_id >= 0 &&
       spelling_id < static_cast<SyllableId>(spelling_map->size)) {
     iter_ = spelling_map->at[spelling_id].begin();
     end_ = spelling_map->at[spelling_id].end();
@@ -92,60 +92,134 @@ Prism::Prism(const path& file_path)
 bool Prism::Load() {
   LOG(INFO) << "loading prism file: " << file_path();
 
-  if (IsOpen())
-    Close();
-
-  if (!OpenReadOnly()) {
-    LOG(ERROR) << "error opening prism file '" << file_path() << "'.";
-    return false;
-  }
-
-  metadata_ = Find<prism::Metadata>(0);
-  if (!metadata_) {
-    LOG(ERROR) << "metadata not found.";
-    Close();
-    return false;
-  }
-  if (strncmp(metadata_->format, kPrismFormatPrefix, kPrismFormatPrefixLen) !=
-      0) {
-    LOG(ERROR) << "invalid metadata.";
-    Close();
-    return false;
-  }
-  // Controlled metadata format field.
-  const char* format_str = &metadata_->format[kPrismFormatPrefixLen];
-  char* format_end = nullptr;
-  double parsed_format = std::strtod(format_str, &format_end);
-  if (format_end == format_str) {
-    LOG(ERROR) << "invalid prism format version.";
-    Close();
-    return false;
-  }
-  format_ = parsed_format;
-
-  // 版本檢查: 強制重構舊版本
-  if (format_ < kPrismFormatVersion - DBL_EPSILON) {
-    LOG(INFO) << "prism format " << format_ << " is too old. upgrading to "
-              << kPrismFormatVersion;
-    Close();
-    return false;
-  }
-
-  char* array = metadata_->double_array.get();
-  if (!array) {
-    LOG(ERROR) << "double array image not found.";
-    Close();
-    return false;
-  }
-  size_t array_size = metadata_->double_array_size;
-  LOG(INFO) << "found double array image of size " << array_size << ".";
-  trie_->set_array(array, array_size);
-
+  trie_->clear();
+  metadata_ = nullptr;
   spelling_map_ = nullptr;
-  if (format_ > 1.0 - DBL_EPSILON) {
-    spelling_map_ = metadata_->spelling_map.get();
+  Close();
+  if (!OpenReadOnly())
+    return false;
+  auto* meta = Find<prism::Metadata>(0);
+  format_ =
+      meta ? ReadFormat(meta->format, sizeof(meta->format), kPrismFormatPrefix)
+           : 0;
+  if (!meta || format_ < kPrismFormatVersion - DBL_EPSILON ||
+      !meta->num_syllables || !meta->num_spellings ||
+      meta->num_spellings > meta->double_array_size ||
+      meta->double_array_size % 256 ||
+      meta->double_array_size > file_size() / trie_->unit_size() ||
+      !Contains(meta->double_array,
+                meta->double_array_size * trie_->unit_size()) ||
+      reinterpret_cast<uintptr_t>(meta->double_array.get()) %
+          alignof(Darts::Details::DoubleArrayUnit) ||
+      !std::memchr(meta->alphabet, 0, sizeof(meta->alphabet)) ||
+      (meta->spelling_map
+           ? !CheckedArray<prism::SpellingMapItem>(meta->spelling_map) ||
+                 meta->spelling_map->size != meta->num_spellings
+           : meta->num_syllables != meta->num_spellings)) {
+    LOG(ERROR) << "拼写索引格式或数组范围无效 " << file_path();
+    Close();
+    return false;
+  }
+  metadata_ = meta;
+  trie_->set_array(meta->double_array.get(), meta->double_array_size);
+  spelling_map_ = meta->spelling_map.get();
+  return true;
+}
+
+bool Prism::Validate() const {
+  if (!IsOpen() || !metadata_ || !trie_->array())
+    return false;
+  // Darts 以 256 个单元为一块，查询时将基址与单个输入字节异或。
+  // set_array 自身不检查地址。基址在块内才能保证所有字节的跳转有效。
+  const auto* units =
+      static_cast<const Darts::Details::DoubleArrayUnit*>(trie_->array());
+  if (units[0].label() != 0)
+    return false;
+  std::array<bool, 256> alphabet{};
+  for (const unsigned char c : metadata_->alphabet) {
+    if (!c)
+      break;
+    if (alphabet[c])
+      return false;
+    alphabet[c] = true;
+  }
+  // 子节点的下标与标签异或即得父节点的基址。反向建立临时子链，
+  // 每个单元只处理一次，不必为每个节点遍历整个字母表。
+  struct Links {
+    uint8_t first = 0;
+    uint8_t next = 0;
+    bool visited = false;
+  };
+  vector<Links> links(trie_->size());
+  size_t leaves = 0;
+  for (size_t i = 0; i < trie_->size(); ++i) {
+    const auto& unit = units[i];
+    if (unit.label() > 255) {
+      if (static_cast<uint32_t>(unit.value()) >= metadata_->num_spellings)
+        return false;
+      ++leaves;
+      continue;
+    }
+    const auto base = i ^ unit.offset();
+    if (base >= trie_->size() ||
+        (unit.has_leaf() && units[base].label() <= 255))
+      return false;
+    if (const auto label = unit.label()) {
+      auto& first = links[i ^ label].first;
+      links[i].next = first;
+      first = static_cast<uint8_t>(label);
+    }
+  }
+  if (leaves != metadata_->num_spellings)
+    return false;
+  // Prism 按键集构造，每个拼写有独立编号。重复访问同一基址会形成环
+  // 或让不同前缀共用一组编号。填充单元没有可达的父节点，不参与遍历。
+  vector<bool> seen(leaves);
+  vector<node_t> pending;
+  pending.emplace_back(0, 0);
+  size_t max_length = 0;
+  while (!pending.empty()) {
+    const auto node = pending.back();
+    pending.pop_back();
+    const auto& unit = units[node.node_pos];
+    const auto base = node.node_pos ^ unit.offset();
+    if (links[base].visited)
+      return false;
+    links[base].visited = true;
+    if (unit.has_leaf()) {
+      const auto value = units[base].value();
+      if (!node.key_length || seen[value])
+        return false;
+      seen[value] = true;
+      --leaves;
+      max_length = (std::max)(max_length, node.key_length);
+    } else if (!links[base].first) {
+      return false;
+    }
+    for (auto c = links[base].first; c; c = links[base ^ c].next) {
+      if (!alphabet[c])
+        return false;
+      pending.emplace_back(base ^ c, node.key_length + 1);
+    }
+  }
+  if (leaves || max_length != metadata_->max_key_length)
+    return false;
+  if (spelling_map_) {
+    for (const auto& list : *spelling_map_) {
+      if (!list.size || !Contains(list.at, list.size))
+        return false;
+      for (const auto& item : list)
+        if (item.syllable_id < 0 ||
+            static_cast<uint32_t>(item.syllable_id) >= num_syllables() ||
+            !ContainsString(item.tips))
+          return false;
+    }
   }
   return true;
+}
+
+uint32_t Prism::num_syllables() const {
+  return IsOpen() && metadata_ ? metadata_->num_syllables : 0;
 }
 
 bool Prism::Save() {
@@ -166,12 +240,16 @@ bool Prism::Build(const Syllabary& syllabary,
   vector<const char*> keys(num_spellings);
   size_t key_id = 0;
   size_t map_size = 0;
+  size_t tips_size = 0;
   size_t max_key_length = 0;
   if (script) {
     for (auto it = script->begin(); it != script->end(); ++it, ++key_id) {
       keys[key_id] = it->first.c_str();
       max_key_length = (std::max)(max_key_length, it->first.length());
       map_size += it->second.size();
+      for (const auto& spelling : it->second)
+        if (!spelling.properties.tips.empty())
+          tips_size += spelling.properties.tips.size() + 1;
     }
   } else {
     for (auto it = syllabary.begin(); it != syllabary.end(); ++it, ++key_id) {
@@ -186,10 +264,11 @@ bool Prism::Build(const Syllabary& syllabary,
   // creating prism file
   size_t array_size = trie_->size();
   size_t image_size = trie_->total_size();
-  const size_t kDescriptorExtraSize = 12;
+  // 每项描述符列表最多补齐三个字节。提示字符串可以很长，必须预留其实际
+  // 大小，否则追加字符串时可能扩容并使正在写入的描述符地址失效。
   size_t estimated_map_size =
-      num_spellings * 12 +
-      map_size * (4 + sizeof(prism::SpellingDescriptor) + kDescriptorExtraSize);
+      num_spellings * (sizeof(prism::SpellingMapItem) + 3) +
+      map_size * sizeof(prism::SpellingDescriptor) + tips_size;
   const size_t kReservedSize = 1024;
   if (!Create(image_size + estimated_map_size + kReservedSize)) {
     LOG(ERROR) << "Error creating prism file '" << file_path() << "'.";
@@ -207,6 +286,7 @@ bool Prism::Build(const Syllabary& syllabary,
   metadata->num_spellings = num_spellings;
   metadata->max_key_length = max_key_length;
   metadata_ = metadata;
+  spelling_map_ = nullptr;
   // alphabet
   {
     set<char> alphabet;
@@ -361,15 +441,15 @@ size_t Prism::array_size() const {
 }
 
 size_t Prism::max_key_length() const {
-  return metadata_ ? metadata_->max_key_length : 0;
+  return IsOpen() && metadata_ ? metadata_->max_key_length : 0;
 }
 
 uint32_t Prism::dict_file_checksum() const {
-  return metadata_ ? metadata_->dict_file_checksum : 0;
+  return IsOpen() && metadata_ ? metadata_->dict_file_checksum : 0;
 }
 
 uint32_t Prism::schema_file_checksum() const {
-  return metadata_ ? metadata_->schema_file_checksum : 0;
+  return IsOpen() && metadata_ ? metadata_->schema_file_checksum : 0;
 }
 
 }  // namespace rime

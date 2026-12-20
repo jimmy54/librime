@@ -4,6 +4,9 @@
 //
 // 2011-11-27 GONG Chen <chen.sst@gmail.com>
 //
+#include <cmath>
+#include <stdexcept>
+
 #include <utf8.h>
 
 #include <rime/dict/preset_vocabulary.h>
@@ -18,16 +21,10 @@ namespace rime {
 static const ResourceType kVocabularyResourceType = {"vocabulary", "", ".txt"};
 
 struct VocabularyDb : public TextDb {
-  VocabularyDb(const path& file_path, const string& db_name);
+  VocabularyDb(const path& file_path, const string& db_name, bool strict);
   an<DbAccessor> cursor;
   static const TextFormat format;
 };
-
-VocabularyDb::VocabularyDb(const path& file_path, const string& db_name)
-    : TextDb(file_path,
-             db_name,
-             kVocabularyResourceType.name,
-             VocabularyDb::format) {}
 
 static bool rime_vocabulary_entry_parser(const TsvView& row,
                                          string* key,
@@ -58,17 +55,45 @@ const TextFormat VocabularyDb::format = {
     "Rime vocabulary",
 };
 
+VocabularyDb::VocabularyDb(const path& file_path,
+                           const string& db_name,
+                           bool strict)
+    : TextDb(file_path, db_name, kVocabularyResourceType.name, format) {
+  if (strict) {
+    // 解析时拒绝坏行，避免旧版读取逻辑把坏权重解释为零并发布。
+    format_.parser = [](const TsvView& row, string* key, string* value) {
+      if (!rime_vocabulary_entry_parser(row, key, value) ||
+          key->find('\0') != string::npos ||
+          !utf8::is_valid(key->begin(), key->end()))
+        throw std::runtime_error("预设词汇编码无效");
+      size_t used = 0;
+      if (!std::isfinite(std::stod(*value, &used)) || used != value->size())
+        throw std::runtime_error("预设词汇权重无效");
+      return true;
+    };
+  }
+}
+
 path PresetVocabulary::DictFilePath(const string& vocabulary) {
   the<ResourceResolver> resource_resolver(
       Service::instance().CreateResourceResolver(kVocabularyResourceType));
   return resource_resolver->ResolvePath(vocabulary);
 }
 
-PresetVocabulary::PresetVocabulary(const string& vocabulary) {
-  db_ = std::make_unique<VocabularyDb>(DictFilePath(vocabulary), vocabulary);
+PresetVocabulary::PresetVocabulary(const string& vocabulary)
+    : PresetVocabulary(vocabulary, path()) {}
+
+PresetVocabulary::PresetVocabulary(const string& vocabulary, const path& file) {
+  db_ = std::make_unique<VocabularyDb>(
+      file.empty() ? DictFilePath(vocabulary) : file, vocabulary,
+      !file.empty());
   if (db_ && db_->OpenReadOnly()) {
     db_->cursor = db_->QueryAll();
   }
+}
+
+bool PresetVocabulary::loaded() const {
+  return db_ && db_->loaded() && db_->cursor;
 }
 
 PresetVocabulary::~PresetVocabulary() {

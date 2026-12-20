@@ -14,6 +14,7 @@
 #include <rime/gear/key_binder.h>
 #include <rime/key_event.h>
 #include <rime/key_table.h>
+#include <rime/live_config.h>
 #include <rime/schema.h>
 #include <rime/switcher.h>
 #include <rime/switches.h>
@@ -153,6 +154,11 @@ static void unset_option(Engine* engine, const string& option) {
 static void select_schema(Engine* engine, const string& schema) {
   if (!engine)
     return;
+  // 此时 .next 还没有下一项。直接创建未发布的方案会把空引擎写入用户偏好。
+  if (LiveConfigScope::HasPartialSchemaList()) {
+    engine->message_sink()("defer_schema", schema);
+    return;
+  }
   if (schema == ".next") {
     Switcher switcher(engine);
     switcher.SelectNextSchema();

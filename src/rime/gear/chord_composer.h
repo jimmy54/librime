@@ -39,12 +39,14 @@ struct ChordingState {
 };
 
 class ChordComposer : public Processor,
+                      public PendingKeyProcessor,
                       public KeyBindingProcessor<ChordComposer> {
  public:
   ChordComposer(const Ticket& ticket);
   ~ChordComposer() override;
 
   ProcessResult ProcessKeyEvent(const KeyEvent& key_event) override;
+  void CancelPendingKeys() override;
 
   Handler CommitRawInput;
 
@@ -79,6 +81,9 @@ class ChordComposer : public Processor,
   string raw_sequence_;
   connection update_connection_;
   connection unhandled_key_connection_;
+  boost::signals2::scoped_connection reload_connection_;
+  boost::signals2::scoped_connection abort_connection_;
+  boost::signals2::scoped_connection option_connection_;
 };
 
 class ChordComposerComponent : public Processor::Component {

@@ -49,6 +49,9 @@ class Deployer : public Messenger {
   RIME_DLL Deployer();
   RIME_DLL ~Deployer();
 
+  // 动态启动只读取或首次创建安装身份。显式部署还可更新发行版信息并修复损坏的配置。
+  RIME_DLL bool InitializeInstallation(bool update = false);
+
   RIME_DLL bool RunTask(const string& task_name,
                         TaskInitializer arg = TaskInitializer());
   bool ScheduleTask(const string& task_name,

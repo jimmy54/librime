@@ -6,9 +6,12 @@
 //
 // 2011-06-30 GONG Chen <chen.sst@gmail.com>
 //
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <locale>
 #include <memory>
+#include <sstream>
 
 #include <boost/interprocess/file_mapping.hpp>
 #include <boost/interprocess/mapped_region.hpp>
@@ -37,7 +40,7 @@ class MappedFileImpl {
     region_.reset();
     file_.reset();
   }
-  bool Flush() { return region_->flush(); }
+  bool Flush() { return region_->flush(0, 0, false); }
   void* get_address() const { return region_->get_address(); }
   size_t get_size() const { return region_->get_size(); }
 
@@ -55,46 +58,36 @@ MappedFile::~MappedFile() {
 }
 
 bool MappedFile::Create(size_t capacity) {
-  if (Exists()) {
-    LOG(INFO) << "overwriting file '" << file_path_ << "'.";
-    Resize(capacity);
-  } else {
-    LOG(INFO) << "creating file '" << file_path_ << "'.";
-    std::filebuf fbuf;
-    fbuf.open(file_path_.c_str(), std::ios_base::in | std::ios_base::out |
-                                      std::ios_base::trunc |
-                                      std::ios_base::binary);
-    if (capacity > 0) {
-      fbuf.pubseekoff(capacity - 1, std::ios_base::beg);
-      fbuf.sputc(0);
-    }
-    fbuf.close();
+  Close();
+  if (!capacity ||
+      (Exists() &&
+       (!std::filesystem::is_regular_file(file_path_) || !Remove())))
+    return false;
+  std::ofstream out(file_path_.c_str(), std::ios::binary);
+  out.close();
+  return out.good() && Resize(capacity) && OpenReadWrite();
+}
+
+static the<MappedFileImpl> OpenMapping(const path& file_path,
+                                       MappedFileImpl::OpenMode mode) {
+  try {
+    return std::make_unique<MappedFileImpl>(file_path, mode);
+  } catch (const boost::interprocess::interprocess_exception& ex) {
+    LOG(ERROR) << "映射文件失败 " << file_path << " " << ex.what();
+    return nullptr;
   }
-  LOG(INFO) << "opening file for read/write access.";
-  file_ = std::make_unique<MappedFileImpl>(file_path_,
-                                           MappedFileImpl::kOpenReadWrite);
-  size_ = 0;
-  return bool(file_);
 }
 
 bool MappedFile::OpenReadOnly() {
-  if (!Exists()) {
-    LOG(ERROR) << "attempt to open non-existent file '" << file_path_ << "'.";
-    return false;
-  }
-  file_ = std::make_unique<MappedFileImpl>(file_path_,
-                                           MappedFileImpl::kOpenReadOnly);
-  size_ = file_->get_size();
-  return bool(file_);
+  file_ = OpenMapping(file_path_, MappedFileImpl::kOpenReadOnly);
+  size_ = file_ ? file_->get_size() : 0;
+  if (!size_)
+    Close();
+  return size_ != 0;
 }
 
 bool MappedFile::OpenReadWrite() {
-  if (!Exists()) {
-    LOG(ERROR) << "attempt to open non-existent file '" << file_path_ << "'.";
-    return false;
-  }
-  file_ = std::make_unique<MappedFileImpl>(file_path_,
-                                           MappedFileImpl::kOpenReadWrite);
+  file_ = OpenMapping(file_path_, MappedFileImpl::kOpenReadWrite);
   size_ = 0;
   return bool(file_);
 }
@@ -121,6 +114,8 @@ bool MappedFile::Flush() {
 }
 
 bool MappedFile::ShrinkToFit() {
+  if (!Flush())
+    return false;
   LOG(INFO) << "shrinking file to fit data size. capacity: " << capacity();
   return Resize(size_);
 }
@@ -135,12 +130,25 @@ bool MappedFile::Resize(size_t capacity) {
   LOG(INFO) << "resize file to: " << capacity;
   if (IsOpen())
     Close();
-  try {
-    std::filesystem::resize_file(file_path_, capacity);
-  } catch (...) {
+  std::error_code ec;
+  auto current = std::filesystem::file_size(file_path_, ec);
+  if (ec)
     return false;
+  if (capacity <= current) {
+    std::filesystem::resize_file(file_path_, capacity, ec);
+    return !ec;
   }
-  return true;
+  // 仅 seek 到文件末尾会产生稀疏文件，磁盘满时首次写映射页可能触发 SIGBUS。
+  // 在映射前实际写入新增空间，让容量不足成为可恢复的构建错误。
+  static const char zeros[65536] = {};
+  std::ofstream out(file_path_.c_str(), std::ios::binary | std::ios::app);
+  while (current < capacity && out) {
+    size_t chunk = (std::min)(sizeof(zeros), capacity - size_t(current));
+    out.write(zeros, chunk);
+    current += chunk;
+  }
+  out.close();
+  return out.good();
 }
 
 String* MappedFile::CreateString(const string& str) {
@@ -169,6 +177,32 @@ size_t MappedFile::capacity() const {
 
 char* MappedFile::address() const {
   return reinterpret_cast<char*>(file_->get_address());
+}
+
+bool MappedFile::ContainsString(const String& str) const {
+  if (!str.data)
+    return true;
+  if (!Contains(str.data))
+    return false;
+  const auto* begin = str.data.get();
+  return std::memchr(begin, 0, size_ - (begin - address())) != nullptr;
+}
+
+double MappedFile::ReadFormat(const char* format,
+                              size_t size,
+                              const char* prefix) {
+  const auto prefix_size = std::strlen(prefix);
+  if (prefix_size >= size || std::memcmp(format, prefix, prefix_size) != 0 ||
+      !std::memchr(format, 0, size))
+    return 0;
+  // 二进制格式版本始终使用小数点，与宿主进程的数字区域设置无关。
+  std::istringstream input(format + prefix_size);
+  input.imbue(std::locale::classic());
+  double version;
+  if (!(input >> std::noskipws >> version) || !input.eof() ||
+      !std::isfinite(version))
+    return 0;
+  return version;
 }
 
 }  // namespace rime

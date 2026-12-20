@@ -50,11 +50,32 @@ ChordComposer::ChordComposer(const Ticket& ticket)
       [this](Context* ctx) { OnContextUpdate(ctx); });
   unhandled_key_connection_ = ctx->unhandled_key_notifier().connect(
       [this](Context* ctx, const KeyEvent& key) { OnUnhandledKey(ctx, key); });
+  abort_connection_ =
+      ctx->abort_notifier().connect([this](Context*) { CancelPendingKeys(); });
+  // 英文模式会跳过并击处理，抬键即使送到引擎也无法再结算。
+  option_connection_ = ctx->option_update_notifier().connect(
+      [this](Context* ctx, const string& option) {
+        if (option == "ascii_mode" && ctx->get_option(option) &&
+            !state_.pressed_keys.empty())
+          CancelPendingKeys();
+      });
+  // 单按空格时不显示并击提示，单凭 Context::IsComposing() 无法判断。
+  reload_connection_ = ctx->reload_guard().connect([this](bool* allowed) {
+    if (editing_chord_ || sending_chord_ || !state_.pressed_keys.empty() ||
+        !state_.recognized_chord.empty())
+      *allowed = false;
+  });
 }
 
 ChordComposer::~ChordComposer() {
   update_connection_.disconnect();
   unhandled_key_connection_.disconnect();
+}
+
+void ChordComposer::CancelPendingKeys() {
+  // 取消输入和选项变更已由上下文负责清理或重算组字，不能在这里重放按键。
+  state_.Clear();
+  raw_sequence_.clear();
 }
 
 bool ChordComposer::CommitRawInput(Context* ctx) {

@@ -73,6 +73,7 @@ class AsciiComposer : public Processor,
   bool is_inline_ascii_ = false;  // 當前是否處於「臨時西文」軌道
   connection update_connection_;
   connection commit_connection_;
+  boost::signals2::scoped_connection reload_connection_;
 };
 
 }  // namespace rime

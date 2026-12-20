@@ -22,6 +22,7 @@ class Registry {
   RIME_DLL void Register(const string& name, ComponentBase* component);
   RIME_DLL void Unregister(const string& name);
   void Clear();
+  const ComponentMap& components() const { return map_; }
 
   RIME_DLL static Registry& instance();
 

@@ -16,6 +16,7 @@
 
 #include "codepage.h"
 #include "completion_catalog.h"
+#include "console_session.h"
 #include "line_editor.h"
 
 namespace {
@@ -338,14 +339,6 @@ void on_message(void* /*context_object*/,
   }
 }
 
-RimeSessionId ensure_session(RimeApi* rime) {
-  RimeSessionId id = rime->create_session();
-  if (!id) {
-    fprintf(stderr, "Error creating rime session.\n");
-  }
-  return id;
-}
-
 int main(int /*argc*/, char* /*argv*/[]) {
   unsigned int codepage = SetConsoleOutputCodePage();
   RimeApi* rime = rime_get_api();
@@ -359,18 +352,23 @@ int main(int /*argc*/, char* /*argv*/[]) {
   fprintf(stderr, "initializing...\n");
 reload:
   rime->initialize(nullptr);
-  Bool full_check = True;
-  if (rime->start_maintenance(full_check))
-    rime->join_maintenance_thread();
+  RimeSessionId session_id = CreateConsoleSession(rime);
+  if (!session_id) {
+    fprintf(stderr, "Error creating rime session.\n");
+    rime->finalize();
+    SetConsoleOutputCodePage(codepage);
+    return 1;
+  }
   fprintf(stderr, "ready.\n");
 
-  RimeSessionId session_id = 0;
   const int kMaxLength = 99;
   LineEditor editor(kMaxLength);
   std::string line;
   while (true) {
     if (!rime->find_session(session_id) &&
-        !(session_id = ensure_session(rime))) {
+        !(session_id = rime->create_session())) {
+      fprintf(stderr, "Error creating rime session.\n");
+      rime->finalize();
       SetConsoleOutputCodePage(codepage);
       return 1;
     }

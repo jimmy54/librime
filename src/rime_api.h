@@ -83,6 +83,11 @@ typedef uintptr_t RimeSessionId;
 //! For passing pointer to capnproto builder as opaque pointer through C API.
 #define RIME_PROTO_BUILDER void
 
+// 动态部署沿用原有 int32_t 字段，不使用 RimeTraits 的尾部对齐空间。
+#define RIME_LIVE_CONFIG_DEFAULT 0
+#define RIME_LIVE_CONFIG_ENABLED 1
+#define RIME_LIVE_CONFIG_DISABLED (-1)
+
 //! Rime traits structure
 /*!
  *  Should be initialized by calling RIME_STRUCT_INIT(Type, var)
@@ -118,7 +123,24 @@ typedef struct rime_traits_t {
   const char* prebuilt_data_dir;
   //! staging directory. defaults to ${user_data_dir}/build
   const char* staging_dir;
+  //! 启用线程时默认自动准备工作区，并在后台更新配置和词典索引。
+  //! 旧结构体、零初始化（含 False）和 True 均开启。显式关闭请使用
+  //! RIME_LIVE_CONFIG_DISABLED，保留传统的部署和维护接口。
+  //! 固定宽度，确保两种 Bool 接口使用相同的 RimeTraits 布局。
+  int32_t enable_live_config;
 } RimeTraits;
+
+typedef struct {
+  int data_size;
+  //! 本次初始化后已完成的检查次数（包括失败），首次完成前为 0。
+  uint64_t revision;
+  //! 最近一次失败原因，成功时为空。
+  char error[256];
+  //! 已有可用的方案。首次准备中也可创建会话，恢复缓存时 revision 可为 0。
+  int32_t ready;
+  //! 正在首次准备方案。优先方案可用时 ready 和 preparing 可同时为真。
+  int32_t preparing;
+} RimeLiveConfigStatus;
 
 typedef struct {
   int length;
@@ -348,6 +370,8 @@ typedef struct RIME_FLAVORED(rime_api_t) {
 
   // session management
 
+  //! 纯源首次准备中立即返回会话 ID，无需轮询或重试。
+  //! 首键和 get_status 不等待索引。尚无可用候选时，明确选词可能需要等待。
   RimeSessionId (*create_session)(void);
   Bool (*find_session)(RimeSessionId session_id);
   Bool (*destroy_session)(RimeSessionId session_id);
@@ -558,6 +582,8 @@ typedef struct RIME_FLAVORED(rime_api_t) {
 
   //! route log records to a handler; NULL restores the built-in backend
   void (*set_log_handler)(RimeLogHandler handler, void* user_data);
+  //! 使用 RIME_STRUCT 初始化。未开启动态配置或不支持线程时返回 False。
+  Bool (*get_live_config_status)(RimeLiveConfigStatus* status);
 } RIME_FLAVORED(RimeApi);
 
 //! API entry

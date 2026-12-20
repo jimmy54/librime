@@ -9,6 +9,7 @@
 #include <rime/algo/syllabifier.h>
 #include <rime/common.h>
 #include <rime/dict/dictionary.h>
+#include <rime/live_index.h>
 #include <rime/resource.h>
 #include <rime/schema.h>
 #include <rime/service.h>
@@ -21,7 +22,8 @@ namespace rime {
 namespace dictionary {
 
 struct Chunk {
-  Table* table = nullptr;
+  // 迭代器可以比原词典更长寿，entries 指向 table 的映射。
+  an<Table> table;
   Code code;
   const table::Entry* entries = nullptr;
   size_t size = 0;
@@ -32,7 +34,7 @@ struct Chunk {
   double quality_len = 0.0;
 
   Chunk() = default;
-  Chunk(Table* t,
+  Chunk(const an<Table>& t,
         const Code& c,
         const table::Entry* e,
         size_t m,
@@ -46,9 +48,12 @@ struct Chunk {
         matching_code_size(m),
         credibility(cr),
         quality_len(q) {}
-  Chunk(Table* t, const TableAccessor& a, double cr = 0.0, double q = 0.0)
+  Chunk(const an<Table>& t,
+        const TableAccessor& a,
+        double cr = 0.0,
+        double q = 0.0)
       : Chunk(t, a, string(), cr, q) {}
-  Chunk(Table* t,
+  Chunk(const an<Table>& t,
         const TableAccessor& a,
         const string& r,
         double cr = 0.0,
@@ -306,7 +311,7 @@ Dictionary::Dictionary(string name,
 // Should not close shared table and prism objects.
 Dictionary::~Dictionary() = default;
 
-static void lookup_table(Table* table,
+static void lookup_table(const an<Table>& table,
                          DictEntryCollector* collector,
                          const SyllableGraph& syllable_graph,
                          size_t start_pos,
@@ -350,7 +355,7 @@ an<DictEntryCollector> Dictionary::Lookup(const SyllableGraph& syllable_graph,
   for (const auto& table : tables_) {
     if (!table->IsOpen())
       continue;
-    lookup_table(table.get(), collector.get(), syllable_graph, start_pos,
+    lookup_table(table, collector.get(), syllable_graph, start_pos,
                  predict_word, initial_credibility);
   }
   // for each group of equal code length, sort it and filter words.
@@ -414,7 +419,7 @@ size_t Dictionary::LookupWords(DictEntryIterator* result,
         TableAccessor a = table->QueryWords(syllable_id);
         if (!a.exhausted()) {
           DLOG(INFO) << "remaining code: " << remaining_code;
-          result->AddChunk({table.get(), a, remaining_code});
+          result->AddChunk({table, a, remaining_code});
         }
       }
     }
@@ -474,11 +479,23 @@ bool Dictionary::Load() {
     LOG(ERROR) << "Error loading prism for dictionary '" << name_ << "'.";
     return false;
   }
-  // packs are optional
+  // 动态版本在发布前已经完成校验。切换时若文件被移走，禁止部分加载。
+  const bool strict = HasLiveIndexes();
+  if (strict &&
+      (primary_table->dict_file_checksum() != prism_->dict_file_checksum() ||
+       primary_table->num_syllables() != prism_->num_syllables())) {
+    LOG(ERROR) << "拼写索引与码表不匹配 " << name_;
+    return false;
+  }
   for (size_t i = 1; i < tables_.size(); ++i) {
     const auto& table = tables_[i];
     if (!table->IsOpen() && table->Exists() && table->Load()) {
       LOG(INFO) << "loaded pack: " << packs_[i - 1];
+    }
+    if (strict && (!table->IsOpen() ||
+                   table->num_syllables() != primary_table->num_syllables())) {
+      LOG(ERROR) << "扩展词典不可用 " << packs_[i - 1];
+      return false;
     }
   }
   return true;
@@ -529,32 +546,35 @@ Dictionary* DictionaryComponent::Create(const Ticket& ticket) {
       }
     }
   }
+  if (!ticket.engine) {
+    // 显式部署可能 Load/Close 已有文件。编译器必须使用自己的对象，
+    // 不能取得在线池里已由输入会话持有的映射。
+    vector<of<Table>> tables = {
+        New<Table>(table_resource_resolver_->ResolvePath(dict_name))};
+    for (const auto& pack : packs)
+      tables.push_back(New<Table>(table_resource_resolver_->ResolvePath(pack)));
+    return new Dictionary(
+        std::move(dict_name), std::move(packs), std::move(tables),
+        New<Prism>(prism_resource_resolver_->ResolvePath(prism_name)));
+  }
   return Create(std::move(dict_name), std::move(prism_name), std::move(packs));
 }
 
 Dictionary* DictionaryComponent::Create(string dict_name,
                                         string prism_name,
                                         vector<string> packs) {
-  // obtain prism and primary table objects
-  auto primary_table = table_map_[dict_name].lock();
-  if (!primary_table) {
-    auto file_path = table_resource_resolver_->ResolvePath(dict_name);
-    table_map_[dict_name] = primary_table = New<Table>(file_path);
-  }
-  auto prism = prism_map_[prism_name].lock();
-  if (!prism) {
-    auto file_path = prism_resource_resolver_->ResolvePath(prism_name);
-    prism_map_[prism_name] = prism = New<Prism>(file_path);
-  }
-  vector<of<Table>> tables = {std::move(primary_table)};
-  for (const auto& pack : packs) {
-    auto table = table_map_[pack].lock();
-    if (!table) {
-      auto file_path = table_resource_resolver_->ResolvePath(pack);
-      table_map_[pack] = table = New<Table>(file_path);
-    }
-    tables.push_back(std::move(table));
-  }
+  auto get_table = [&](const string& name) {
+    auto file = ResolveLiveIndex(name + ".table.bin",
+                                 table_resource_resolver_->ResolvePath(name));
+    return GetMappedFile(file, table_map_);
+  };
+  auto prism_path =
+      ResolveLiveIndex(prism_name + ".prism.bin",
+                       prism_resource_resolver_->ResolvePath(prism_name));
+  auto prism = GetMappedFile(prism_path, prism_map_);
+  vector<of<Table>> tables = {get_table(dict_name)};
+  for (const auto& pack : packs)
+    tables.push_back(get_table(pack));
   return new Dictionary(std::move(dict_name), std::move(packs),
                         std::move(tables), std::move(prism));
 }

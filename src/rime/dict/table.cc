@@ -6,7 +6,6 @@
 //
 #include <algorithm>
 #include <cfloat>
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <queue>
@@ -22,7 +21,6 @@ const char kTableFormatLatest[] = "Rime::Table/4.0";
 const int kTableFormatLowestCompatible = 4.0;
 
 const char kTableFormatPrefix[] = "Rime::Table/";
-const size_t kTableFormatPrefixLen = sizeof(kTableFormatPrefix) - 1;
 
 TableAccessor::TableAccessor(Code index_code,
                              const List<table::Entry>* list,
@@ -267,6 +265,12 @@ bool Table::OnBuildFinish() {
     LOG(ERROR) << "Error creating string table image.";
     return false;
   }
+  // 字符串镜像可能大于预估值。底层文件扩容后，旧地址已失效。
+  metadata_ = Find<table::Metadata>(0);
+  if (!metadata_)
+    return false;
+  syllabary_ = metadata_->syllabary.get();
+  index_ = metadata_->index.get();
   string_table_builder_->Dump(image, image_size);
   metadata_->string_table = image;
   metadata_->string_table_size = image_size;
@@ -287,56 +291,104 @@ Table::~Table() = default;
 bool Table::Load() {
   LOG(INFO) << "loading table file: " << file_path();
 
-  if (IsOpen())
-    Close();
+  string_table_.reset();
+  syllabary_ = nullptr;
+  index_ = nullptr;
+  metadata_ = nullptr;
+  Close();
+  if (!OpenReadOnly())
+    return false;
 
-  if (!OpenReadOnly()) {
-    LOG(ERROR) << "Error opening table file '" << file_path() << "'.";
-    return false;
+  auto* meta = Find<table::Metadata>(0);
+  if (meta &&
+      ReadFormat(meta->format, sizeof(meta->format), kTableFormatPrefix) >=
+          kTableFormatLowestCompatible - DBL_EPSILON &&
+      meta->num_syllables && meta->string_table_size &&
+      CheckedArray<table::StringType>(meta->syllabary) &&
+      meta->num_syllables == meta->syllabary->size &&
+      CheckedArray<table::HeadIndexNode>(meta->index) &&
+      meta->num_syllables == meta->index->size &&
+      Contains(meta->string_table, meta->string_table_size)) {
+    try {
+      metadata_ = meta;
+      if (OnLoad()) {
+        syllabary_ = meta->syllabary.get();
+        index_ = meta->index.get();
+        return true;
+      }
+    } catch (const marisa::Exception& ex) {
+      LOG(ERROR) << "无法加载字符串索引 " << ex.what();
+    }
   }
+  LOG(ERROR) << "码表格式或索引范围无效 " << file_path();
+  metadata_ = nullptr;
+  Close();
+  return false;
+}
 
-  metadata_ = Find<table::Metadata>(0);
-  if (!metadata_) {
-    LOG(ERROR) << "metadata not found.";
-    Close();
+bool Table::Validate() const {
+  if (!metadata() || !string_table_ || !syllabary_ || !index_)
     return false;
-  }
-  if (strncmp(metadata_->format, kTableFormatPrefix, kTableFormatPrefixLen) !=
-      0) {
-    LOG(ERROR) << "invalid metadata.";
-    Close();
-    return false;
-  }
-  // Controlled metadata format field.
-  const char* format_str = &metadata_->format[kTableFormatPrefixLen];
-  char* format_end = nullptr;
-  double format_version = std::strtod(format_str, &format_end);
-  if (format_end == format_str) {
-    LOG(ERROR) << "invalid table format version.";
-    Close();
-    return false;
-  }
-  if (format_version < kTableFormatLowestCompatible - DBL_EPSILON) {
-    LOG(ERROR) << "table format version " << format_version
-               << " is no longer supported. please upgrade to version "
-               << kTableFormatLatest;
-    return false;
-  }
+  const auto num_strings = string_table_->NumKeys();
+  for (const auto& syllable : *syllabary_)
+    if (syllable.str_id() >= num_strings)
+      return false;
 
-  syllabary_ = metadata_->syllabary.get();
-  if (!syllabary_) {
-    LOG(ERROR) << "syllabary not found.";
-    Close();
-    return false;
-  }
-  index_ = metadata_->index.get();
-  if (!index_) {
-    LOG(ERROR) << "table index not found.";
-    Close();
-    return false;
-  }
+  size_t remaining = metadata_->num_entries;
+  auto check_entries = [&](const List<table::Entry>& entries) {
+    if (!entries.size)
+      return true;
+    if (entries.size > remaining || !Contains(entries.at, entries.size))
+      return false;
+    remaining -= entries.size;
+    for (const auto& entry : entries)
+      if (entry.text.str_id() >= num_strings)
+        return false;
+    return true;
+  };
+  auto valid_code = [&](SyllableId code) {
+    return code >= 0 && static_cast<size_t>(code) < syllabary_->size;
+  };
+  auto check_next = [&](auto&& self, const OffsetPtr<table::PhraseIndex>& next,
+                        size_t depth) -> bool {
+    if (!next)
+      return true;
+    if (depth == Code::kIndexCodeMaxLength) {
+      auto* tail = CheckedArray<table::LongEntry>(next);
+      if (!tail || tail->size > remaining)
+        return false;
+      remaining -= tail->size;
+      for (const auto& item : *tail) {
+        const auto& extra = item.extra_code;
+        if (!extra.size || !Contains(extra.at, extra.size) ||
+            item.entry.text.str_id() >= num_strings ||
+            !std::all_of(extra.begin(), extra.end(), valid_code))
+          return false;
+      }
+      return true;
+    }
+    auto* trunk = CheckedArray<table::TrunkIndexNode>(next);
+    if (!trunk || trunk->size > remaining)
+      return false;
+    SyllableId previous = -1;
+    for (const auto& node : *trunk) {
+      if (!valid_code(node.key) || node.key <= previous ||
+          !check_entries(node.entries) ||
+          !self(self, node.next_level, depth + 1))
+        return false;
+      previous = node.key;
+    }
+    return true;
+  };
+  for (const auto& node : *index_)
+    if (!check_entries(node.entries) ||
+        !check_next(check_next, node.next_level, 1))
+      return false;
+  return remaining == 0;
+}
 
-  return OnLoad();
+uint32_t Table::num_syllables() const {
+  return metadata() ? metadata_->num_syllables : 0;
 }
 
 bool Table::Save() {
@@ -355,16 +407,21 @@ bool Table::Save() {
 }
 
 uint32_t Table::dict_file_checksum() const {
-  return metadata_ ? metadata_->dict_file_checksum : 0;
+  return metadata() ? metadata_->dict_file_checksum : 0;
 }
 
 bool Table::BeginBuild(const Syllabary& syllabary,
                        size_t num_entries,
+                       size_t code_count,
                        uint32_t dict_file_checksum) {
   const size_t kReservedSize = 4096;
   const size_t num_syllables = syllabary.size();
-  const size_t estimated_file_size =
-      kReservedSize + 32 * num_syllables + 64 * num_entries;
+  // 构建索引时，字符串构建器仍引用映射内的条目。长词的额外编码也需一次
+  // 预留，以免索引尚未完成时扩容导致这些引用失效。
+  const uint64_t estimated_file_size = kReservedSize + 32ULL * num_syllables +
+                                       64ULL * num_entries + 4ULL * code_count;
+  if (estimated_file_size > (std::numeric_limits<size_t>::max)())
+    return false;
   LOG(INFO) << "building table.";
   LOG(INFO) << "num syllables: " << num_syllables;
   LOG(INFO) << "num entries: " << num_entries;
@@ -413,10 +470,11 @@ bool Table::Build(const Syllabary& syllabary,
                   const Vocabulary& entries,
                   size_t num_entries,
                   uint32_t dict_file_checksum) {
-  if (!entries.Validate())
+  if (entries.entries.size() != num_entries || !entries.Validate())
     return false;
   const size_t num_syllables = syllabary.size();
-  if (!BeginBuild(syllabary, num_entries, dict_file_checksum))
+  if (!BeginBuild(syllabary, num_entries, entries.codes.size(),
+                  dict_file_checksum))
     return false;
 
   LOG(INFO) << "creating table index.";

@@ -6,6 +6,7 @@
  */
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 
 #include <rime_api.h>
 
@@ -135,22 +136,34 @@ int main(int /*argc*/, char* /*argv*/[]) {
   RIME_STRUCT(RimeTraits, traits);
   traits.app_name = "sample.console";
   traits.modules = sample_modules;
+  // 与普通控制台共用可执行文件目录时隔离示例，单独运行仍可使用当前目录。
+  if (std::ifstream("sample-data/sample.schema.yaml")) {
+    traits.shared_data_dir = "sample-data";
+    traits.user_data_dir = "sample-data";
+  }
   rime->setup(&traits);
 
   rime->set_notification_handler(&on_message, nullptr);
 
   fprintf(stderr, "initializing...\n");
   rime->initialize(&traits);
-  Bool full_check = True;
-  if (rime->start_maintenance(full_check))
-    rime->join_maintenance_thread();
-  fprintf(stderr, "ready.\n");
-
+  // 兼容旧头文件、旧动态库和禁用线程的构建。
+#if defined(RIME_LIVE_CONFIG_DISABLED) && !defined(RIME_NO_THREADING)
+  if (!RIME_API_AVAILABLE(rime, get_live_config_status))
+#endif
+  {
+    if (rime->start_maintenance(True))
+      rime->join_maintenance_thread();
+  }
   RimeSessionId session_id = rime->create_session();
-  if (!session_id) {
+  RIME_STRUCT(RimeStatus, initial);
+  if (!session_id || !rime->get_status(session_id, &initial)) {
     fprintf(stderr, "Error creating rime session.\n");
+    rime->finalize();
     return 1;
   }
+  rime->free_status(&initial);
+  fprintf(stderr, "ready.\n");
 
   const int kMaxLength = 99;
   char line[kMaxLength + 1] = {0};

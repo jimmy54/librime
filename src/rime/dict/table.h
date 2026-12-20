@@ -198,6 +198,9 @@ class Table : public MappedFile {
   RIME_DLL ~Table() override;
 
   RIME_DLL bool Load();
+  // 后台发布前的完整遍历。普通加载只检查元数据和直接引用的范围。
+  RIME_DLL bool Validate() const;
+  RIME_DLL uint32_t num_syllables() const;
   // Builds the string table and writes the file.
   RIME_DLL bool Save();
   // Builds the table index from the vocabulary. The string table is built in
@@ -217,14 +220,15 @@ class Table : public MappedFile {
   RIME_DLL string GetEntryText(const table::Entry& entry);
 
   uint32_t dict_file_checksum() const;
-  table::Metadata* metadata() const { return metadata_; }
+  table::Metadata* metadata() const { return IsOpen() ? metadata_ : nullptr; }
   bool IsStringTableAligned() const {
-    return !metadata_ || StringTable::IsAligned(metadata_->string_table.get());
+    return !metadata() || StringTable::IsAligned(metadata_->string_table.get());
   }
 
  private:
   bool BeginBuild(const Syllabary& syllabary,
                   size_t num_entries,
+                  size_t code_count,
                   uint32_t dict_file_checksum);
   bool FinishBuild();
   table::Index* BuildIndex(const Vocabulary& entries, size_t num_syllables);

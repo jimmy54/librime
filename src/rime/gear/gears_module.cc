@@ -34,14 +34,22 @@
 #include <rime/gear/switch_translator.h>
 #include <rime/gear/table_translator.h>
 #include <rime/gear/uniquifier.h>
+#include <rime/live_resources.h>
 #include <rime/registry.h>
 #include <rime_api.h>
+
+namespace rime {
+Translator::Component* CreateStartupTranslator();
+}
 
 static void rime_gears_initialize() {
   using namespace rime;
 
   LOG(INFO) << "registering components from module 'gears'.";
   Registry& r = Registry::instance();
+
+  r.Register("live_opencc_loader", CreateLiveOpenccLoader());
+  r.Register("live_grammar_validator", CreateLiveGrammarValidator());
 
   // processors
   r.Register("ascii_composer", new Component<AsciiComposer>);
@@ -68,6 +76,7 @@ static void rime_gears_initialize() {
   r.Register("fallback_segmentor", new Component<FallbackSegmentor>);
 
   // translators
+  r.Register("startup_translator", CreateStartupTranslator());
   r.Register("echo_translator", new Component<EchoTranslator>);
   r.Register("punct_translator", new Component<PunctTranslator>);
   r.Register("table_translator", new Component<TableTranslator>);

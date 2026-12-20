@@ -9,7 +9,9 @@
 
 #include <stdint.h>
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
+#include <limits>
 
 #include <rime/common.h>
 #include <rime_api.h>
@@ -45,6 +47,7 @@ class OffsetPtr {
   }
 
  private:
+  friend class MappedFile;
   Offset to_offset(const T* ptr) const {
     return ptr ? (char*)ptr - (char*)(&offset_) : 0;
   }
@@ -108,6 +111,16 @@ class RIME_DLL MappedFile {
   size_t capacity() const;
   char* address() const;
 
+  // 文件中的偏移量相对其自身存储位置。先验证整数范围，随后才解引用。
+  template <class T>
+  bool Contains(const OffsetPtr<T>& ptr, size_t count = 1) const;
+
+  template <class T, class U>
+  const Array<T>* CheckedArray(const OffsetPtr<U>& ptr) const;
+
+  bool ContainsString(const String& str) const;
+  static double ReadFormat(const char* format, size_t size, const char* prefix);
+
  public:
   // noncpyable
   MappedFile(const MappedFile&) = delete;
@@ -136,6 +149,8 @@ class RIME_DLL MappedFile {
 
 template <class T>
 T* MappedFile::Allocate(size_t count) {
+  if (count > (std::numeric_limits<size_t>::max)() / sizeof(T))
+    return nullptr;
   return reinterpret_cast<T*>(
       AllocateAlignedBytes(sizeof(T) * count, alignof(T)));
 }
@@ -147,6 +162,9 @@ inline char* MappedFile::AllocateAlignedBytes(size_t num_bytes,
 
   const size_t prev_size = size_;
   const size_t offset = (prev_size + alignment - 1) & ~(alignment - 1);
+  if (offset < prev_size ||
+      num_bytes > (std::numeric_limits<size_t>::max)() - offset)
+    return nullptr;
   const size_t new_size = offset + num_bytes;
   if (new_size > capacity()) {
     // not enough space; grow the file
@@ -165,20 +183,68 @@ inline char* MappedFile::AllocateAlignedBytes(size_t num_bytes,
 
 template <class T>
 T* MappedFile::Find(size_t offset) {
-  if (!IsOpen() || offset > size_)
+  if (!IsOpen() || offset > size_ || sizeof(T) > size_ - offset ||
+      offset % alignof(T))
     return nullptr;
   return reinterpret_cast<T*>(address() + offset);
 }
 
 template <class T>
+bool MappedFile::Contains(const OffsetPtr<T>& ptr, size_t count) const {
+  if (!IsOpen() || !ptr)
+    return false;
+  const int64_t location = reinterpret_cast<const char*>(&ptr) - address();
+  const int64_t offset = location + ptr.offset_;
+  return offset >= 0 && static_cast<uint64_t>(offset) <= size_ &&
+         offset % alignof(T) == 0 && count <= (size_ - offset) / sizeof(T);
+}
+
+template <class T, class U>
+const Array<T>* MappedFile::CheckedArray(const OffsetPtr<U>& ptr) const {
+  if (!Contains(ptr))
+    return nullptr;
+  const auto* array = reinterpret_cast<const Array<T>*>(ptr.get());
+  const auto offset = reinterpret_cast<const char*>(array) - address();
+  const auto available = size_ - offset;
+  if (offset % alignof(Array<T>) || available < offsetof(Array<T>, at) ||
+      array->size > (available - offsetof(Array<T>, at)) / sizeof(T))
+    return nullptr;
+  return array;
+}
+
+template <class T>
 Array<T>* MappedFile::CreateArray(size_t array_size) {
-  const size_t num_bytes = sizeof(Array<T>) + sizeof(T) * (array_size - 1);
+  const auto header_size = offsetof(Array<T>, at);
+  if (array_size > (std::numeric_limits<uint32_t>::max)() ||
+      array_size >
+          ((std::numeric_limits<size_t>::max)() - header_size) / sizeof(T))
+    return nullptr;
+  const size_t num_bytes = header_size + sizeof(T) * array_size;
   Array<T>* ret = reinterpret_cast<Array<T>*>(
       AllocateAlignedBytes(num_bytes, alignof(Array<T>)));
   if (!ret)
     return nullptr;
   ret->size = array_size;
   return ret;
+}
+
+// 版本目录不同的同名映射不能复用。池中只保留弱引用，在创建新映射时回收旧键。
+template <class T>
+an<T> GetMappedFile(const path& file_path, map<string, weak<T>>& pool) {
+  auto key = file_path.to_utf8_string();
+  auto found = pool.find(key);
+  if (found != pool.end())
+    if (auto existing = found->second.lock())
+      return existing;
+  for (auto it = pool.begin(); it != pool.end();) {
+    if (it->second.expired())
+      it = pool.erase(it);
+    else
+      ++it;
+  }
+  auto file = New<T>(file_path);
+  pool.emplace(std::move(key), file);
+  return file;
 }
 
 }  // namespace rime

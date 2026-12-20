@@ -43,6 +43,10 @@ bool Config::SaveToFile(const path& file_path) {
   return data_->SaveToFile(file_path);
 }
 
+bool Config::SaveToFileAtomic(const path& file_path) {
+  return data_->SaveToFileAtomic(file_path);
+}
+
 bool Config::IsNull(const string& path) {
   auto p = data_->Traverse(path);
   return !p || p->type() == ConfigItem::kNull;
@@ -176,7 +180,8 @@ ConfigComponentBase::ConfigComponentBase(ResourceResolver* resource_resolver)
 ConfigComponentBase::~ConfigComponentBase() = default;
 
 Config* ConfigComponentBase::Create(const string& file_name) {
-  return new Config(GetConfigData(file_name));
+  auto data = GetConfigData(file_name);
+  return data ? new Config(data) : nullptr;
 }
 
 an<ConfigData> ConfigComponentBase::GetConfigData(const string& file_name) {
@@ -208,6 +213,14 @@ void ConfigBuilder::InstallPlugin(ConfigCompilerPlugin* plugin) {
   plugins_.push_back(the<ConfigCompilerPlugin>(plugin));
 }
 
+void ConfigBuilder::InstallStandardPlugins() {
+  InstallPlugin(new AutoPatchConfigPlugin);
+  InstallPlugin(new DefaultConfigPlugin);
+  InstallPlugin(new LegacyPresetConfigPlugin);
+  InstallPlugin(new LegacyDictionaryConfigPlugin);
+  InstallPlugin(new BuildInfoPlugin);
+}
+
 template <class Container>
 struct MultiplePlugins : ConfigCompilerPlugin {
   Container& plugins;
@@ -235,7 +248,8 @@ bool MultiplePlugins<Container>::ReviewedByAll(Reviewer reviewer,
                                                ConfigCompiler* compiler,
                                                an<ConfigResource> resource) {
   for (const auto& plugin : plugins) {
-    if (!((*plugin).*reviewer)(compiler, resource))
+    if (!((*plugin).*reviewer)(compiler, resource) ||
+        !compiler->error().empty())
       return false;
   }
   return true;
@@ -243,13 +257,46 @@ bool MultiplePlugins<Container>::ReviewedByAll(Reviewer reviewer,
 
 an<ConfigData> ConfigBuilder::LoadConfig(ResourceResolver* resource_resolver,
                                          const string& config_id) {
-  MultiplePlugins<decltype(plugins_)> multiple_plugins(plugins_);
-  ConfigCompiler compiler(resource_resolver, &multiple_plugins);
-  auto resource = compiler.Compile(config_id);
-  if (resource->loaded && !compiler.Link(resource)) {
-    LOG(ERROR) << "error building config: " << config_id;
+  auto result = Build(resource_resolver, config_id);
+  if (!result.data)
+    LOG(ERROR) << "error building config: " << config_id << ": "
+               << result.error;
+  return result.data;
+}
+
+ConfigBuildResult ConfigBuilder::Build(ResourceResolver* resolver,
+                                       const string& config_id) {
+  ConfigBuildResult result;
+  if (!resolver) {
+    result.error = config_id + " 缺少资源解析器";
+    return result;
   }
-  return resource->data;
+  MultiplePlugins<decltype(plugins_)> multiple_plugins(plugins_);
+  ConfigCompiler compiler(resolver, &multiple_plugins);
+  try {
+    auto resource = compiler.Compile(config_id);
+    if (!resource->loaded)
+      compiler.ReportError("无法加载配置 " + config_id);
+    else if (!compiler.Link(resource))
+      compiler.ReportError("无法链接配置 " + config_id);
+    else
+      result.data = resource->data;
+  } catch (const std::exception& ex) {
+    compiler.ReportError(config_id + ": " + ex.what());
+  }
+  compiler.EnumerateResources([&](an<ConfigResource> resource) {
+    result.dependencies.emplace(resource->resource_id, resource->source_path);
+    result.checksums.emplace(resource->resource_id, resource->checksum);
+  });
+  result.error = compiler.error();
+  return result;
+}
+
+ConfigBuildResult BuildConfigInMemory(ResourceResolver* resolver,
+                                      const string& config_id) {
+  ConfigBuilder builder;
+  builder.InstallStandardPlugins();
+  return builder.Build(resolver, config_id);
 }
 
 }  // namespace rime

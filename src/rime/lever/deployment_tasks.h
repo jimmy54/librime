@@ -12,6 +12,9 @@
 
 namespace rime {
 
+class Config;
+class ConfigMap;
+
 // detects changes in either user configuration or upgraded shared data
 class DetectModifications : public DeploymentTask {
  public:
@@ -63,6 +66,7 @@ class ConfigFileUpdate : public DeploymentTask {
       : file_name_(file_name), version_key_(version_key) {}
   ConfigFileUpdate(TaskInitializer arg);
   bool Run(Deployer* deployer) override;
+  the<Config> LoadOrBuild(Deployer* deployer, ConfigMap* inputs = nullptr);
 
  protected:
   string file_name_;

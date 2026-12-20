@@ -12,13 +12,11 @@
 #include <memory>
 
 #include <boost/algorithm/string.hpp>
-#include <boost/uuid/random_generator.hpp>
-#include <boost/uuid/uuid.hpp>
-#include <boost/uuid/uuid_io.hpp>
 
 #include <rime/algo/fs.h>
 #include <rime/algo/utilities.h>
 #include <rime/common.h>
+#include <rime/config/config_source.h>
 #include <rime/lever/compile_unit.h>
 #include <rime/lever/deployment_tasks.h>
 #include <rime/lever/user_dict_manager.h>
@@ -32,6 +30,21 @@ namespace fs = std::filesystem;
 namespace rime {
 
 static bool MaybeCreateDirectory(path dir);
+
+// 依赖包括尚不存在的可选补丁，也可能在子目录或被用户目录的同名文件覆盖。
+static bool ConfigInputsChanged(const an<ConfigMap>& checksums) {
+  the<ResourceResolver> resolver(Service::instance().CreateResourceResolver(
+      {"config_source_file", "", ".yaml"}));
+  for (const auto& [id, expected] : *checksums) {
+    auto value = As<ConfigValue>(expected);
+    if (!value || value->empty() ||
+        ConfigSourceChecksum(resolver->ResolvePath(id)) != value->str()) {
+      LOG(INFO) << "config input changed: " << id;
+      return true;
+    }
+  }
+  return false;
+}
 
 DetectModifications::DetectModifications(TaskInitializer arg) {
   try {
@@ -71,122 +84,29 @@ bool DetectModifications::Run(Deployer* /*deployer*/) {
   {
     the<Config> user_config(Config::Require("user_config")->Create("user"));
     user_config->GetInt("var/last_build_time", &last_build_time);
+    if (last_modified <= (time_t)last_build_time) {
+      auto inputs = user_config->GetMap("var/config_checksums");
+      return inputs && ConfigInputsChanged(inputs);
+    }
   }
-  if (last_modified > (time_t)last_build_time) {
-    LOG(INFO) << "modifications detected. workspace needs update.";
-    return true;
-  }
-  return false;
+  LOG(INFO) << "modifications detected. workspace needs update.";
+  return true;
 }
 
 bool InstallationUpdate::Run(Deployer* deployer) {
-  LOG(INFO) << "updating rime installation info.";
-  const path& user_data_path(deployer->user_data_dir);
-  if (!fs::exists(user_data_path)) {
-    LOG(INFO) << "creating user data dir: " << user_data_path;
-    std::error_code ec;
-    if (!fs::create_directories(user_data_path, ec)) {
-      LOG(ERROR) << "Error creating user data dir: " << user_data_path;
-    }
-  }
-  path installation_info(user_data_path / "installation.yaml");
-  Config config;
-  string installation_id;
-  string last_distro_code_name;
-  string last_distro_version;
-  string last_rime_version;
-  if (config.LoadFromFile(installation_info) && config.IsMap("")) {
-    if (config.GetString("installation_id", &installation_id)) {
-      LOG(INFO) << "installation info exists. installation id: "
-                << installation_id;
-      // for now:
-      deployer->user_id = installation_id;
-    }
-    string sync_dir;
-    if (config.GetString("sync_dir", &sync_dir)) {
-      deployer->sync_dir = path(sync_dir);
-    } else {
-      deployer->sync_dir = user_data_path / "sync";
-    }
-    LOG(INFO) << "sync dir: " << deployer->sync_dir;
-    bool backup_config_files;
-    if (config.GetBool("backup_config_files", &backup_config_files)) {
-      deployer->backup_config_files = backup_config_files;
-    }
-    if (config.GetString("distribution_code_name", &last_distro_code_name)) {
-      LOG(INFO) << "previous distribution: " << last_distro_code_name;
-    }
-    if (config.GetString("distribution_version", &last_distro_version)) {
-      LOG(INFO) << "previous distribution version: " << last_distro_version;
-    }
-    if (config.GetString("rime_version", &last_rime_version)) {
-      LOG(INFO) << "previous Rime version: " << last_rime_version;
-    }
-  } else {
-    deployer->sync_dir = user_data_path / "sync";
-  }
-  if (!installation_id.empty() &&
-      last_distro_code_name == deployer->distribution_code_name &&
-      last_distro_version == deployer->distribution_version &&
-      last_rime_version == RIME_VERSION) {
-    return true;
-  }
-  LOG(INFO) << "creating installation info.";
-  if (!config.IsMap("")) {
-    config = Config();
-  }
-  time_t now = time(nullptr);
-  string time_str(ctime(&now));
-  boost::trim(time_str);
-  if (installation_id.empty()) {
-    installation_id =
-        boost::uuids::to_string(boost::uuids::random_generator()());
-    LOG(INFO) << "generated installation id: " << installation_id;
-    // for now:
-    deployer->user_id = installation_id;
-    config.SetString("installation_id", installation_id);
-    config.SetString("install_time", time_str);
-  } else {
-    config.SetString("update_time", time_str);
-  }
-  if (!deployer->distribution_name.empty()) {
-    config.SetString("distribution_name", deployer->distribution_name);
-    LOG(INFO) << "distribution: " << deployer->distribution_name;
-  }
-  if (!deployer->distribution_code_name.empty()) {
-    config.SetString("distribution_code_name",
-                     deployer->distribution_code_name);
-    LOG(INFO) << "distribution code name: " << deployer->distribution_code_name;
-  }
-  if (!deployer->distribution_version.empty()) {
-    config.SetString("distribution_version", deployer->distribution_version);
-    LOG(INFO) << "distribution version: " << deployer->distribution_version;
-  }
-  config.SetString("sync_dir", deployer->sync_dir.to_utf8_string());
-  config.SetBool("backup_config_files", deployer->backup_config_files);
-  config.SetString("rime_version", RIME_VERSION);
-  LOG(INFO) << "Rime version: " << RIME_VERSION;
-  return config.SaveToFile(installation_info);
+  return deployer->InitializeInstallation(true);
 }
 
 bool WorkspaceUpdate::Run(Deployer* deployer) {
   LOG(INFO) << "updating workspace.";
-  {
-    the<DeploymentTask> t;
-    t = std::make_unique<ConfigFileUpdate>("default.yaml", "config_version");
-    t->Run(deployer);
-    // Deprecated: symbols.yaml is only used as source file
-    // t.reset(new ConfigFileUpdate("symbols.yaml", "config_version"));
-    // t->Run(deployer);
-    t = std::make_unique<SymlinkingPrebuiltDictionaries>();
-    t->Run(deployer);
-  }
-
-  the<Config> config(Config::Require("config")->Create("default"));
+  auto inputs = New<ConfigMap>();
+  auto config = ConfigFileUpdate("default.yaml", "config_version")
+                    .LoadOrBuild(deployer, inputs.get());
   if (!config) {
     LOG(ERROR) << "Error loading default config.";
     return false;
   }
+  SymlinkingPrebuiltDictionaries().Run(deployer);
   auto schema_list = config->GetList("schema_list");
   if (!schema_list) {
     LOG(WARNING) << "schema list not defined.";
@@ -199,19 +119,18 @@ bool WorkspaceUpdate::Run(Deployer* deployer) {
 
   the<ResourceResolver> resolver(Service::instance().CreateResourceResolver(
       {"schema_source_file", "", ".schema.yaml"}));
-  auto* schema_component = Config::Require("schema");
 
   // Phase 1 (serial): update schema config files and collect compile units.
   // All accesses to the shared, non-thread-safe component caches happen in
   // this phase.
   CompileGraph graph;
-  map<string, path> schemas;
+  map<string, an<ConfigList>> dependencies;
   auto process_schema = [&](const string& schema_id, bool as_dependency) {
-    if (schemas.find(schema_id) != schemas.end())  // already processed
+    auto [entry, inserted] = dependencies.emplace(schema_id, nullptr);
+    if (!inserted)  // already processed
       return;
     LOG(INFO) << "schema: " << schema_id;
     path schema_path = resolver->ResolvePath(schema_id);
-    schemas[schema_id] = schema_path;
     if (schema_path.empty() || !fs::exists(schema_path)) {
       if (as_dependency) {
         LOG(WARNING) << "missing input schema; skipped unsatisfied dependency: "
@@ -222,17 +141,14 @@ bool WorkspaceUpdate::Run(Deployer* deployer) {
       }
       return;
     }
-    the<DeploymentTask> config_file_update(
-        new ConfigFileUpdate(schema_id + ".schema.yaml", "schema/version"));
-    if (!config_file_update->Run(deployer)) {
-      ++failure;
-      return;
-    }
-    the<Config> schema_config(schema_component->Create(schema_id));
+    auto schema_config =
+        ConfigFileUpdate(schema_id + ".schema.yaml", "schema/version")
+            .LoadOrBuild(deployer, inputs.get());
     if (!schema_config) {
       ++failure;
       return;
     }
+    entry->second = schema_config->GetList("schema/dependencies");
     CompileUnit unit;
     switch (CreateDictionaryCompileUnit(schema_id, std::move(schema_config),
                                         false, &unit)) {
@@ -263,11 +179,8 @@ bool WorkspaceUpdate::Run(Deployer* deployer) {
     // the schema's own dictionary is compiled before its direct dependencies,
     // matching the upstream serial build order (only one level; dependencies
     // of dependencies are not compiled)
-    the<Config> schema_config(schema_component->Create(schema_id));
-    if (!schema_config)
-      continue;
-    if (auto dependencies = schema_config->GetList("schema/dependencies")) {
-      for (auto& d : *dependencies) {
+    if (auto list = dependencies.at(schema_id)) {
+      for (auto& d : *list) {
         auto dependency = As<ConfigValue>(d);
         if (!dependency)
           continue;
@@ -296,11 +209,15 @@ bool WorkspaceUpdate::Run(Deployer* deployer) {
   LOG(INFO) << "finished updating schemas: " << success << " success, "
             << failure << " failure.";
 
+  if (failure)
+    return false;
+
   the<Config> user_config(Config::Require("user_config")->Create("user"));
+  user_config->SetItem("var/config_checksums", inputs);
   // TODO: store as 64-bit number to avoid the year 2038 problem
   user_config->SetInt("var/last_build_time", (int)time(nullptr));
 
-  return failure == 0;
+  return true;
 }
 
 SchemaUpdate::SchemaUpdate(TaskInitializer arg) : verbose_(false) {
@@ -350,8 +267,11 @@ static bool TrashDeprecatedUserCopy(const path& shared_copy,
     RemoveVersionSuffix(&shared_copy_version, ".minimal");
   }
   Config user_config;
+  if (!user_config.LoadFromFile(user_copy)) {
+    // 损坏的用户配置不能当作旧版配置移走，应由编译器报告错误。
+    return false;
+  }
   bool is_customized_user_copy =
-      user_config.LoadFromFile(user_copy) &&
       user_config.GetString(version_key, &user_copy_version) &&
       RemoveVersionSuffix(&user_copy_version, ".custom.");
   int cmp = CompareVersionString(shared_copy_version, user_copy_version);
@@ -387,13 +307,11 @@ bool SchemaUpdate::Run(Deployer* deployer) {
     return false;
   }
 
-  the<DeploymentTask> config_file_update(
-      new ConfigFileUpdate(schema_id + ".schema.yaml", "schema/version"));
-  if (!config_file_update->Run(deployer)) {
+  config = ConfigFileUpdate(schema_id + ".schema.yaml", "schema/version")
+               .LoadOrBuild(deployer);
+  if (!config) {
     return false;
   }
-  // reload compiled config
-  config.reset(Config::Require("schema")->Create(schema_id));
   string dict_name;
   if (!config->GetString("translator/dictionary", &dict_name)) {
     // not requiring a dictionary
@@ -438,65 +356,49 @@ ConfigFileUpdate::ConfigFileUpdate(TaskInitializer arg) {
   }
 }
 
-static bool ConfigNeedsUpdate(Config* config) {
-  auto build_info = (*config)["__build_info"];
-  if (!build_info.IsMap()) {
-    LOG(INFO) << "missing build info";
-    return true;
-  }
-  auto timestamps = build_info["timestamps"];
-  if (!timestamps.IsMap()) {
-    LOG(INFO) << "missing timestamps";
-    return true;
-  }
-  the<ResourceResolver> resolver(Service::instance().CreateResourceResolver(
-      {"config_source_file", "", ".yaml"}));
-  for (const auto& entry : *timestamps.AsMap()) {
-    auto value = As<ConfigValue>(entry.second);
-    int recorded_time = 0;
-    if (!value || !value->GetInt(&recorded_time)) {
-      LOG(WARNING) << "invalid timestamp for " << entry.first;
-      return true;
-    }
-    path source_file = resolver->ResolvePath(entry.first);
-    if (!fs::exists(source_file)) {
-      if (recorded_time) {
-        LOG(INFO) << "source file no longer exists: " << source_file;
-        return true;
-      }
-      continue;
-    }
-    if (recorded_time !=
-        (int)filesystem::to_time_t(fs::last_write_time(source_file))) {
-      LOG(INFO) << "source file " << (recorded_time ? "changed: " : "added: ")
-                << source_file;
-      return true;
-    }
-  }
-  return false;
+bool ConfigFileUpdate::Run(Deployer* deployer) {
+  return LoadOrBuild(deployer) != nullptr;
 }
 
-bool ConfigFileUpdate::Run(Deployer* deployer) {
-  const path shared_data_path(deployer->shared_data_dir);
-  const path user_data_path(deployer->user_data_dir);
+the<Config> ConfigFileUpdate::LoadOrBuild(Deployer* deployer,
+                                          ConfigMap* inputs) {
+  the<ResourceResolver> resolver(
+      Service::instance().CreateDeployedResourceResolver(
+          {"compiled_config", "", ".yaml"}));
+  const auto name = resolver->ToFilePath(file_name_);
   // trash deprecated user copy created by an older version of Rime
-  path source_config_path(shared_data_path / file_name_);
-  path dest_config_path(user_data_path / file_name_);
-  path trash = user_data_path / "trash";
+  path source_config_path(deployer->shared_data_dir / name);
+  path dest_config_path(deployer->user_data_dir / name);
+  path trash = deployer->user_data_dir / "trash";
   if (TrashDeprecatedUserCopy(source_config_path, dest_config_path,
                               version_key_, trash)) {
     LOG(WARNING) << "deprecated user copy of '" << file_name_
                  << "' is moved to " << trash;
   }
-  // build the config file if needs update
-  the<Config> config(Config::Require("config")->Create(file_name_));
-  if (ConfigNeedsUpdate(config.get())) {
-    if (!MaybeCreateDirectory(deployer->staging_dir)) {
-      return false;
-    }
-    config.reset(Config::Require("config_builder")->Create(file_name_));
+  // 部署读取实际文件，不能命中仍被旧会话持有的运行时配置缓存。
+  auto file = resolver->ResolvePath(resolver->ToResourceId(file_name_));
+  auto config = std::make_unique<Config>();
+  an<ConfigMap> checksums;
+  if (fs::is_regular_file(file) && config->LoadFromFile(file)) {
+    // 有些发行包仅包含编译产物，不能要求提供不存在的源配置。
+    if (!fs::exists(source_config_path) && !fs::exists(dest_config_path))
+      return config;
+    checksums = config->GetMap("__build_info/checksums");
   }
-  return true;
+  // 旧产物只有秒级时间戳，在源文件可用时重编一次以生成内容指纹。
+  if (!checksums || checksums->empty() || ConfigInputsChanged(checksums)) {
+    if (!MaybeCreateDirectory(deployer->staging_dir))
+      return nullptr;
+    config.reset(Config::Require("config_builder")->Create(file_name_));
+    if (!config)
+      return nullptr;
+    checksums = config->GetMap("__build_info/checksums");
+  }
+  if (inputs && checksums) {
+    for (const auto& [id, checksum] : *checksums)
+      inputs->Set(id, checksum);
+  }
+  return config;
 }
 
 bool PrebuildAllSchemas::Run(Deployer* deployer) {

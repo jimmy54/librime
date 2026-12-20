@@ -136,6 +136,13 @@ StreamingChordProcessor::StreamingChordProcessor(const Ticket& ticket)
   // 聲明方案使用並擊特性 (啓用鼠鬚管抬鍵轉發通道)
   Context* ctx = engine_->context();
   ctx->set_option("_chord_typing", true);
+  abort_connection_ =
+      ctx->abort_notifier().connect([this](Context*) { CancelPendingKeys(); });
+  reload_connection_ = ctx->reload_guard().connect([this](bool* allowed) {
+    if (pending_solo_key_ || is_replaying_ || is_chord_open_ ||
+        !pressed_chord_keys_.empty())
+      *allowed = false;
+  });
 }
 
 bool StreamingChordProcessor::IsInitial(char32_t key) const {
@@ -166,6 +173,10 @@ char32_t StreamingChordProcessor::ConvertToChordKey(int keycode) const {
 
 void StreamingChordProcessor::ResetTracking() {
   ClearPendingPrompt();
+  CancelPendingKeys();
+}
+
+void StreamingChordProcessor::CancelPendingKeys() {
   last_key_event_ = {};
   pending_solo_key_ = {};
   pressed_chord_keys_.clear();

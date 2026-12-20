@@ -7,7 +7,6 @@
 //
 #include <algorithm>
 #include <cfloat>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -16,9 +15,11 @@
 
 #include <boost/algorithm/string.hpp>
 
+#include <rime/algo/encoder.h>
 #include <rime/dict/db_pool_impl.h>
 #include <rime/dict/dict_settings.h>
 #include <rime/dict/reverse_lookup_dictionary.h>
+#include <rime/live_index.h>
 #include <rime/resource.h>
 #include <rime/schema.h>
 #include <rime/service.h>
@@ -30,7 +31,6 @@ const char kReverseFormat[] = "Rime::Reverse/3.1";
 const double kReverseFormatCompatible = 3.0;
 
 const char kReverseFormatPrefix[] = "Rime::Reverse/";
-const size_t kReverseFormatPrefixLen = sizeof(kReverseFormatPrefix) - 1;
 
 static const char* kStemKeySuffix = "\x1fstem";
 
@@ -39,56 +39,88 @@ ReverseDb::ReverseDb(const path& file_path) : MappedFile(file_path) {}
 bool ReverseDb::Load() {
   LOG(INFO) << "loading reversedb: " << file_path();
 
-  if (IsOpen())
-    Close();
+  key_trie_.reset();
+  value_trie_.reset();
+  metadata_ = nullptr;
+  Close();
+  if (!OpenReadOnly())
+    return false;
 
-  if (!OpenReadOnly()) {
-    LOG(ERROR) << "Error opening reversedb '" << file_path() << "'.";
-    return false;
-  }
-
-  metadata_ = Find<reverse::Metadata>(0);
-  if (!metadata_) {
-    LOG(ERROR) << "metadata not found.";
-    Close();
-    return false;
-  }
-  if (strncmp(metadata_->format, kReverseFormatPrefix,
-              kReverseFormatPrefixLen) != 0) {
-    LOG(ERROR) << "invalid metadata.";
-    Close();
-    return false;
-  }
-  // Controlled metadata format field.
-  const char* format_str = &metadata_->format[kReverseFormatPrefixLen];
-  char* format_end = nullptr;
-  double format = std::strtod(format_str, &format_end);
-  if (format_end == format_str) {
-    LOG(ERROR) << "invalid reversedb format version.";
-    Close();
-    return false;
-  }
-  if (format - kReverseFormatCompatible < 0.0 - DBL_EPSILON ||
-      format - kReverseFormatCompatible > 1.0 + DBL_EPSILON) {
-    LOG(ERROR) << "incompatible reversedb format.";
+  auto* meta = Find<reverse::Metadata>(0);
+  const auto format = meta ? ReadFormat(meta->format, sizeof(meta->format),
+                                        kReverseFormatPrefix)
+                           : 0;
+  if (!meta || format < kReverseFormatCompatible - DBL_EPSILON ||
+      format > kReverseFormatCompatible + 1.0 + DBL_EPSILON ||
+      !meta->key_trie_size || !meta->value_trie_size ||
+      !Contains(meta->key_trie, meta->key_trie_size) ||
+      !Contains(meta->value_trie, meta->value_trie_size) ||
+      !ContainsString(meta->dict_settings) ||
+      (meta->index.size && !Contains(meta->index.at, meta->index.size))) {
+    LOG(ERROR) << "反查库格式或索引范围无效 " << file_path();
     Close();
     return false;
   }
 
-  key_trie_ = std::make_unique<StringTable>(metadata_->key_trie.get(),
-                                            metadata_->key_trie_size);
-  value_trie_ = std::make_unique<StringTable>(metadata_->value_trie.get(),
-                                              metadata_->value_trie_size);
+  try {
+    auto keys = std::make_unique<StringTable>(meta->key_trie.get(),
+                                              meta->key_trie_size);
+    auto values = std::make_unique<StringTable>(meta->value_trie.get(),
+                                                meta->value_trie_size);
+    if (keys->NumKeys() == meta->index.size) {
+      key_trie_ = std::move(keys);
+      value_trie_ = std::move(values);
+      metadata_ = meta;
+      return true;
+    }
+  } catch (const marisa::Exception& ex) {
+    LOG(ERROR) << "无法加载反查库 " << ex.what();
+  }
+  Close();
+  return false;
+}
 
+static an<DictSettings> ReadDictSettings(const reverse::Metadata* metadata) {
+  if (!metadata || metadata->dict_settings.empty())
+    return nullptr;
+  std::istringstream input(metadata->dict_settings.c_str());
+  auto settings = New<DictSettings>();
+  return settings->LoadFromStream(input) ? settings : nullptr;
+}
+
+bool ReverseDb::Validate() const {
+  if (!metadata() || !key_trie_ || !value_trie_)
+    return false;
+  const auto num_values = value_trie_->NumKeys();
+  for (size_t i = 0; i < metadata_->index.size; ++i)
+    if (metadata_->index.at[i] >= num_values)
+      return false;
+  // 预编译反查库也可能携带造词规则。发布前使用与在线造词相同的解析器。
+  if (!metadata_->dict_settings.empty()) {
+    auto settings = ReadDictSettings(metadata_);
+    if (!settings)
+      return false;
+    if (auto rules = settings->GetList("encoder/rules")) {
+      TableEncoder encoder;
+      try {
+        if (!encoder.LoadSettings(settings.get()) ||
+            encoder.encoding_rules().size() != rules->size())
+          return false;
+      } catch (const boost::regex_error& ex) {
+        LOG(ERROR) << "反查库造词规则无效 " << ex.what();
+        return false;
+      }
+    }
+  }
   return true;
 }
 
 bool ReverseDb::Lookup(const string& text, string* result) {
-  if (!key_trie_ || !value_trie_ || !metadata_->index.size) {
+  if (!metadata() || !key_trie_ || !value_trie_ || !metadata_->index.size) {
     return false;
   }
   StringId key_id = key_trie_->Lookup(text);
-  if (key_id == kInvalidStringId) {
+  if (key_id >= metadata_->index.size) {
     return false;
   }
   StringId value_id = metadata_->index.at[key_id];
@@ -222,7 +254,8 @@ bool ReverseDb::Build(DictSettings* settings,
   string dict_settings;
   if (settings && settings->use_rule_based_encoder()) {
     std::ostringstream yaml;
-    settings->SaveToStream(yaml);
+    if (!settings->SaveToStream(yaml))
+      return false;
     dict_settings = yaml.str();
   }
 
@@ -296,7 +329,7 @@ bool ReverseDb::Save() {
 }
 
 uint32_t ReverseDb::dict_file_checksum() const {
-  return metadata_ ? metadata_->dict_file_checksum : 0;
+  return metadata() ? metadata_->dict_file_checksum : 0;
 }
 
 ReverseLookupDictionary::ReverseLookupDictionary(an<ReverseDb> db) : db_(db) {}
@@ -315,17 +348,7 @@ bool ReverseLookupDictionary::LookupStems(const string& text, string* result) {
 }
 
 an<DictSettings> ReverseLookupDictionary::GetDictSettings() {
-  an<DictSettings> settings;
-  reverse::Metadata* metadata = db_->metadata();
-  if (metadata && !metadata->dict_settings.empty()) {
-    string yaml(metadata->dict_settings.c_str());
-    std::istringstream iss(yaml);
-    settings = New<DictSettings>();
-    if (!settings->LoadFromStream(iss)) {
-      settings.reset();
-    }
-  }
-  return settings;
+  return ReadDictSettings(db_->metadata());
 }
 
 static const ResourceType kReverseDbResourceType = {"reverse_db", "",
@@ -338,9 +361,10 @@ ReverseLookupDictionaryComponent::ReverseLookupDictionaryComponent()
 
 ReverseLookupDictionary* ReverseLookupDictionaryComponent::Create(
     const string& dict_name) {
-  auto db = GetDb(dict_name);
-  return new ReverseLookupDictionary(db);
-};
+  auto file = ResolveLiveIndex(dict_name + ".reverse.bin",
+                               resource_resolver_->ResolvePath(dict_name));
+  return new ReverseLookupDictionary(GetMappedFile(file, db_pool_));
+}
 
 ReverseLookupDictionary* ReverseLookupDictionaryComponent::Create(
     const Ticket& ticket) {
@@ -352,6 +376,9 @@ ReverseLookupDictionary* ReverseLookupDictionaryComponent::Create(
     // missing!
     return nullptr;
   }
+  if (!ticket.engine)
+    return new ReverseLookupDictionary(
+        New<ReverseDb>(resource_resolver_->ResolvePath(dict_name)));
   return Create(dict_name);
 }
 

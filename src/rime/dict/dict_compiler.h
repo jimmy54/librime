@@ -21,6 +21,7 @@ class DictSettings;
 class EditDistanceCorrector;
 class EntryCollector;
 class ResourceResolver;
+struct LiveIndexJob;
 
 class DictCompiler {
  public:
@@ -38,15 +39,20 @@ class DictCompiler {
   void set_options(int options) { options_ = options; }
 
  private:
+  friend class IsolatedIndexCompiler;
+  explicit DictCompiler(const LiveIndexJob& job);
+
   bool BuildTable(int table_index,
                   EntryCollector& collector,
                   DictSettings* settings,
                   const vector<path>& dict_files,
-                  uint32_t dict_file_checksum);
+                  uint32_t dict_file_checksum,
+                  const LiveIndexJob* job = nullptr);
   bool BuildPrism(const path& schema_file,
                   uint32_t dict_file_checksum,
                   uint32_t schema_file_checksum,
-                  const Syllabary& syllabary);
+                  const Syllabary& syllabary,
+                  const LiveIndexJob* job = nullptr);
   bool BuildReverseDb(DictSettings* settings,
                       const Syllabary& syllabary,
                       const Vocabulary& vocabulary,

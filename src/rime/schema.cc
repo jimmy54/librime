@@ -22,6 +22,13 @@ Schema::Schema(const string& schema_id) : schema_id_(schema_id) {
   FetchUsefulConfigItems();
 }
 
+void Schema::UpdatePageSize(int size) {
+  // 动态模式下每个 Schema 有独立的 ConfigData。保留 Config 地址、选项和组件。
+  if (size > 0 && size != page_size_ && config_ &&
+      config_->SetInt("menu/page_size", size))
+    page_size_ = size;
+}
+
 void Schema::FetchUsefulConfigItems() {
   if (!config_) {
     schema_name_ = schema_id_ + "?";

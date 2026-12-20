@@ -33,6 +33,10 @@ void SplitLine(std::string_view line, TsvView* row) {
 }  // namespace
 
 int TsvReader::operator()(Sink* sink) {
+  return Read(sink, false);
+}
+
+int TsvReader::Read(Sink* sink, bool strict) {
   if (!sink)
     return 0;
   LOG(INFO) << "reading tsv file: " << file_path_;
@@ -47,6 +51,8 @@ int TsvReader::operator()(Sink* sink) {
   while (getline(fin, line)) {
     ++line_no;
     boost::algorithm::trim_right(line);
+    if (strict && line.find('\0') != string::npos)
+      return -1;
     // skip empty lines and comments
     if (line.empty())
       continue;
@@ -58,6 +64,8 @@ int TsvReader::operator()(Sink* sink) {
         if (row.size() != 2 || !sink->MetaPut(string(row[0]), string(row[1]))) {
           LOG(WARNING) << "invalid metadata at line " << line_no
                        << " in file: " << file_path_ << ".";
+          if (strict)
+            return -1;
         }
       } else if (line == "# no comment") {
         // a "# no comment" line disables further comments
@@ -70,10 +78,14 @@ int TsvReader::operator()(Sink* sink) {
     if (!parser_(row, &key, &value) || !sink->Put(key, value)) {
       LOG(WARNING) << "invalid entry at line " << line_no
                    << " in file: " << file_path_ << ".";
+      if (strict)
+        return -1;
       continue;
     }
     ++num_entries;
   }
+  if (strict && (!fin.eof() || fin.bad()))
+    return -1;
   fin.close();
   return num_entries;
 }

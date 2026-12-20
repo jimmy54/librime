@@ -70,9 +70,9 @@ struct LevelDbWrapper {
   // erased. A WriteBatch can't be looked up.
   hash_map<string, std::optional<string>> pending;
 
-  leveldb::Status Open(const path& file_path, bool readonly) {
+  leveldb::Status Open(const path& file_path, bool create_if_missing) {
     leveldb::Options options;
-    options.create_if_missing = !readonly;
+    options.create_if_missing = create_if_missing;
     options.block_cache = SharedBlockCache();
     // user dict writes are small and frequent; a 4MB default memtable is
     // overkill and would be freed only on flush
@@ -297,16 +297,18 @@ bool LevelDb::Open() {
     return false;
   Initialize();
   readonly_ = false;
-  auto status = db_->Open(file_path(), readonly_);
+  // 目标目录中可能只缺 CURRENT。此时允许自动创建会覆盖原有数据。
+  const bool recover = !opening_for_live_config();
+  auto status = db_->Open(file_path(), recover || !Exists());
   loaded_ = status.ok();
 
-  if (!loaded_ && status.IsCorruption()) {
+  if (!loaded_ && recover && status.IsCorruption()) {
     // The db may be corrupted by an interrupted write, leaving CURRENT
     // dangling. Try to salvage the data before giving up.
     LOG(WARNING) << "db '" << name() << "' is corrupted: " << status.ToString()
                  << "; trying to recover.";
     if (Recover()) {
-      status = db_->Open(file_path(), readonly_);
+      status = db_->Open(file_path(), true);
       loaded_ = status.ok();
     }
   }
@@ -330,7 +332,7 @@ bool LevelDb::OpenReadOnly() {
     return false;
   Initialize();
   readonly_ = true;
-  auto status = db_->Open(file_path(), readonly_);
+  auto status = db_->Open(file_path(), false);
   loaded_ = status.ok();
 
   if (!loaded_) {

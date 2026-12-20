@@ -32,6 +32,8 @@ class TsvReader {
       : file_path_(file_path), parser_(parser) {}
   // return number of records read
   int operator()(Sink* sink);
+  // 严格读取在首个无法解析或写入的记录、读文件出错时返回 -1。
+  int Read(Sink* sink, bool strict);
 
  protected:
   path file_path_;

@@ -10,6 +10,11 @@ file(GLOB rime_dict_src CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rime/dict
 file(GLOB rime_gears_src CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rime/gear/*.cc")
 file(GLOB rime_levers_src CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rime/lever/*.cc")
 
+if(Opencc_DICT_DIR)
+  set_source_files_properties(rime/live_resource_store.cc rime/gear/live_opencc_loader.cc
+    PROPERTIES COMPILE_DEFINITIONS "RIME_OPENCC_DICT_DIR=\"${Opencc_DICT_DIR}\"")
+endif()
+
 if(rime_plugins_library)
   set(rime_plugins_src ../plugins/plugin.cc ../plugins/plugins_module.cc)
 endif()

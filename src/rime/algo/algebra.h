@@ -33,6 +33,8 @@ class Projection {
   RIME_DLL bool Apply(string* value);
   // {z, y, x} -> {a, b, c, d}
   RIME_DLL bool Apply(Script* value);
+  // 动态构建要区分“没有规则命中”和“规则执行失败”。
+  bool Apply(Script* value, bool throw_on_error);
 
  protected:
   vector<of<Calculation>> calculation_;

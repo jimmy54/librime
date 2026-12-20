@@ -76,6 +76,8 @@ class Prism : public MappedFile {
   RIME_DLL explicit Prism(const path& file_path);
 
   RIME_DLL bool Load();
+  RIME_DLL bool Validate() const;
+  RIME_DLL uint32_t num_syllables() const;
   RIME_DLL bool Save();
   RIME_DLL bool Build(const Syllabary& syllabary,
                       const Script* script = nullptr,

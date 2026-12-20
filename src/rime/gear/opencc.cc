@@ -4,6 +4,7 @@
 //
 #include <random>
 #include <sstream>
+#include <stdexcept>
 
 #include <rime/common.h>
 #include <rime/gear/opencc.h>
@@ -28,17 +29,28 @@ void Opencc::Initialize() {
   if (initialized_)
     return;
   initialized_ = true;
-  opencc::Config config;
   try {
-    // opencc accepts file path encoded in UTF-8.
-    converter_ = config.NewFromFile(config_path_.to_utf8_string());
-
-    const list<opencc::ConversionPtr> conversions =
-        converter_->GetConversionChain()->GetConversions();
-    dict_ = conversions.front()->GetDict();
+    Load({});
   } catch (...) {
     LOG(ERROR) << "opencc config not found: " << config_path_;
   }
+}
+
+// 动态配置在后台预加载，构造失败时不发布部分初始化的转换器。
+void Opencc::Load(const string& json) {
+  opencc::Config config;
+  auto converter = json.empty()
+                       ? config.NewFromFile(config_path_.to_utf8_string())
+                       : config.NewFromString(json, string());
+  if (!converter || !converter->GetConversionChain())
+    throw std::runtime_error("OpenCC 缺少转换链");
+  const auto conversions = converter->GetConversionChain()->GetConversions();
+  if (conversions.empty() || !conversions.front() ||
+      !conversions.front()->GetDict())
+    throw std::runtime_error("OpenCC 转换链为空");
+  dict_ = conversions.front()->GetDict();
+  converter_ = std::move(converter);
+  initialized_ = true;
 }
 
 bool Opencc::ConvertWord(const string& text, vector<string>* forms) {

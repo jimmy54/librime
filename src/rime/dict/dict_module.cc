@@ -16,6 +16,7 @@
 #include <rime/dict/user_db.h>
 #include <rime/dict/user_db_recovery_task.h>
 #include <rime/dict/user_dictionary.h>
+#include <rime/live_index.h>
 #include <rime/registry.h>
 #include <rime_api.h>
 
@@ -46,6 +47,7 @@ static void rime_dict_initialize() {
   r.Register("corrector", new CorrectorComponent);
 
   r.Register("dictionary", new DictionaryComponent);
+  r.Register("live_index_compiler", CreateLiveIndexCompiler());
   r.Register("reverse_lookup_dictionary", new ReverseLookupDictionaryComponent);
   r.Register("user_dictionary", new UserDictionaryComponent);
 

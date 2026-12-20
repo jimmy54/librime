@@ -25,6 +25,7 @@ class Schema {
   Config* config() const { return config_.get(); }
   void set_config(Config* config) { config_.reset(config); }
 
+  void UpdatePageSize(int size);
   int page_size() const { return page_size_; }
   bool page_down_cycle() const { return page_down_cycle_; }
   const string& select_keys() const { return select_keys_; }

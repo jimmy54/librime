@@ -61,6 +61,13 @@ AsciiComposer::AsciiComposer(const Ticket& ticket)
         [this](Context* ctx) { OnContextUpdate(ctx); });
     commit_connection_ =
         ctx->commit_notifier().connect([this](Context* ctx) { OnCommit(ctx); });
+    // 修饰键单击的动作由抬键触发，按下和抬起应使用同一套绑定。
+    reload_connection_ = ctx->reload_guard().connect([this](bool* allowed) {
+      if ((shift_key_pressed_ || ctrl_key_pressed_ || alt_key_pressed_ ||
+           super_key_pressed_) &&
+          std::chrono::steady_clock::now() < toggle_expired_)
+        *allowed = false;
+    });
   }
 }
 

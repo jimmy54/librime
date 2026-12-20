@@ -43,6 +43,8 @@ class Db : public Class<Db, const string&> {
   RIME_DLL virtual bool Remove();
 
   virtual bool Open() = 0;
+  // 保留后端的虚函数入口，试用新配置时禁止重建或部分载入现有用户库。
+  bool OpenForLiveConfig();
   virtual bool OpenReadOnly() = 0;
   virtual bool Close() = 0;
 
@@ -72,6 +74,7 @@ class Db : public Class<Db, const string&> {
   void enable() { disabled_.store(false, std::memory_order_release); }
 
  protected:
+  bool opening_for_live_config() const;
   string name_;
   path file_path_;
   bool loaded_ = false;

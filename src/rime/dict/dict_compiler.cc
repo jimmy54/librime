@@ -23,6 +23,7 @@
 #include <rime/dict/prism.h>
 #include <rime/dict/reverse_lookup_dictionary.h>
 #include <rime/dict/table.h>
+#include <rime/live_index.h>
 #include <rime/resource.h>
 #include <rime/service.h>
 
@@ -71,6 +72,8 @@ bool FillVocabulary(EntryCollector& collector,
   // memory while the vocabulary grows.
   vector<SyllableId> code;
   while (!collector.entries.empty()) {
+    if (collector.entries.size() % 4096 == 0)
+      collector.CheckCancelled();
     auto& entry = collector.entries.front();
     code.clear();
     std::string_view syllable;
@@ -97,10 +100,9 @@ void SortVocabulary(DictSettings* settings, Vocabulary* vocabulary) {
                           const Vocabulary::Entry& b) {
         const SyllableId* a_code = vocabulary->code_of(a);
         const SyllableId* b_code = vocabulary->code_of(b);
-        const size_t a_prefix =
-            std::min<size_t>(a.code_length, Code::kIndexCodeMaxLength);
-        const size_t b_prefix =
-            std::min<size_t>(b.code_length, Code::kIndexCodeMaxLength);
+        constexpr size_t max_length = Code::kIndexCodeMaxLength;
+        const size_t a_prefix = std::min<size_t>(a.code_length, max_length);
+        const size_t b_prefix = std::min<size_t>(b.code_length, max_length);
         if (std::lexicographical_compare(a_code, a_code + a_prefix, b_code,
                                          b_code + b_prefix))
           return true;
@@ -131,12 +133,16 @@ bool CompileTable(Table* table,
   Vocabulary vocabulary;
   if (!FillVocabulary(collector, syllable_to_id, &vocabulary))
     return false;
+  collector.CheckCancelled();
   SortVocabulary(settings, &vocabulary);
+  collector.CheckCancelled();
   // The table build releases the vocabulary before building the string table,
   // so anything else that needs the entries runs first.
   if (on_vocabulary_ready && !on_vocabulary_ready(vocabulary))
     return false;
-  table->Remove();
+  collector.CheckCancelled();
+  if (table->Exists() && !table->Remove())
+    return false;
   if (!table->Build(collector.syllabary, vocabulary, collector.num_entries,
                     dict_file_checksum)) {
     return false;
@@ -144,6 +150,7 @@ bool CompileTable(Table* table,
   // Save() builds the string table, the memory peak of a compile, so release
   // the vocabulary now.
   vocabulary = Vocabulary{};
+  collector.CheckCancelled();
   return table->Save();
 }
 
@@ -348,15 +355,23 @@ bool DictCompiler::BuildTable(int table_index,
                               EntryCollector& collector,
                               DictSettings* settings,
                               const vector<path>& dict_files,
-                              uint32_t dict_file_checksum) {
+                              uint32_t dict_file_checksum,
+                              const LiveIndexJob* job) {
   auto& table = tables_[table_index];
   auto target_path =
-      relocate_target(table->file_path(), target_resolver_.get());
+      job ? table->file_path()
+          : relocate_target(table->file_path(), target_resolver_.get());
   LOG(INFO) << "building table: " << target_path;
   table = New<Table>(target_path);
 
-  collector.Configure(settings);
+  if (job)
+    collector.ConfigureIsolated(settings, source_resolver_.get(),
+                                job->cancelled);
+  else
+    collector.Configure(settings);
   collector.Collect(dict_files);
+  if (job && (collector.entries.empty() || collector.syllabary.empty()))
+    return false;
   if (options_ & kDump) {
     path dump_path(table->file_path());
     dump_path.replace_extension(".txt");
@@ -383,6 +398,8 @@ bool DictCompiler::BuildReverseDb(DictSettings* settings,
   // build .reverse.bin
   auto target_path = target_resolver_->ResolvePath(dict_name_ + ".reverse.bin");
   ReverseDb reverse_db(target_path);
+  if (reverse_db.Exists() && !reverse_db.Remove())
+    return false;
   if (!reverse_db.Build(settings, syllabary, vocabulary, stems,
                         dict_file_checksum) ||
       !reverse_db.Save()) {
@@ -395,10 +412,12 @@ bool DictCompiler::BuildReverseDb(DictSettings* settings,
 bool DictCompiler::BuildPrism(const path& schema_file,
                               uint32_t dict_file_checksum,
                               uint32_t schema_file_checksum,
-                              const Syllabary& syllabary) {
+                              const Syllabary& syllabary,
+                              const LiveIndexJob* job) {
   LOG(INFO) << "building prism...";
   auto target_path =
-      relocate_target(prism_->file_path(), target_resolver_.get());
+      job ? prism_->file_path()
+          : relocate_target(prism_->file_path(), target_resolver_.get());
   prism_ = New<Prism>(target_path);
 
   // reuse the in-memory syllabary when available; otherwise load it from the
@@ -423,12 +442,17 @@ bool DictCompiler::BuildPrism(const path& schema_file,
     }
     Projection p;
     auto algebra = config.GetList("speller/algebra");
-    if (algebra && p.Load(algebra)) {
+    const bool loaded = algebra && p.Load(algebra);
+    if (job && !loaded && !config.IsNull("speller/algebra"))
+      return false;
+    if (loaded) {
       for (const auto& x : *syllables) {
         script.AddSyllable(x);
       }
-      if (!p.Apply(&script)) {
+      if (!p.Apply(&script, job != nullptr)) {
         script.clear();
+      } else if (job && script.empty()) {
+        return false;
       }
     }
 
@@ -461,7 +485,8 @@ bool DictCompiler::BuildPrism(const path& schema_file,
   }
   // build .prism.bin
   {
-    prism_->Remove();
+    if (prism_->Exists() && !prism_->Remove())
+      return false;
     if (!prism_->Build(*syllables, script.empty() ? nullptr : &script,
                        dict_file_checksum, schema_file_checksum) ||
         !prism_->Save()) {

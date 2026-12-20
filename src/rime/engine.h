@@ -38,6 +38,14 @@ class Engine : public Messenger {
   void set_active_engine(Engine* engine = nullptr) { active_engine_ = engine; }
 
   RIME_DLL static Engine* Create();
+  // 在会话线程准备候选引擎。沿用会话状态，不写入用户方案偏好。
+  RIME_DLL static Engine* CreateForReload(const string& schema_id,
+                                          Engine* previous);
+  RIME_DLL bool CanReload() const;
+  // 仅在构造可回退的新引擎时，组件才可因动态资源缺失而中止构造。
+  RIME_DLL bool IsPreparingLiveConfig() const;
+  RIME_DLL Schema* switcher_schema() const;
+  void FinishStartup();
 
  protected:
   Engine();
