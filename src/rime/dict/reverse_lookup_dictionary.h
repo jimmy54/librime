@@ -44,6 +44,7 @@ class ReverseDb : public MappedFile {
   RIME_DLL explicit ReverseDb(const path& file_path);
 
   RIME_DLL bool Load();
+  RIME_DLL bool Validate() const;
   RIME_DLL bool Lookup(const string& text, string* result);
 
   // Builds the reverse lookup table from the single-syllable entries of the
@@ -57,10 +58,10 @@ class ReverseDb : public MappedFile {
   RIME_DLL bool Save();
 
   uint32_t dict_file_checksum() const;
-  reverse::Metadata* metadata() const { return metadata_; }
+  reverse::Metadata* metadata() const { return IsOpen() ? metadata_ : nullptr; }
   bool IsStringTableAligned() const {
-    return !metadata_ || (StringTable::IsAligned(metadata_->key_trie.get()) &&
-                          StringTable::IsAligned(metadata_->value_trie.get()));
+    return !metadata() || (StringTable::IsAligned(metadata_->key_trie.get()) &&
+                           StringTable::IsAligned(metadata_->value_trie.get()));
   }
 
  private:

@@ -27,7 +27,7 @@ class Config : public Class<Config, const string&>, public ConfigItemRef {
   RIME_DLL ~Config() override;
   // instances of Config with identical config id share a copy of config data
   // in the ConfigComponent
-  explicit Config(an<ConfigData> data);
+  RIME_DLL explicit Config(an<ConfigData> data);
 
   // returns whether actually saved to file.
   bool Save();
@@ -35,6 +35,7 @@ class Config : public Class<Config, const string&>, public ConfigItemRef {
   bool SaveToStream(std::ostream& stream);
   RIME_DLL bool LoadFromFile(const path& file_path);
   RIME_DLL bool SaveToFile(const path& file_path);
+  RIME_DLL bool SaveToFileAtomic(const path& file_path);
 
   // access a tree node of a particular type with "path/to/node"
   RIME_DLL bool IsNull(const string& path);
@@ -71,7 +72,19 @@ class Config : public Class<Config, const string&>, public ConfigItemRef {
 
 class ConfigCompiler;
 class ConfigCompilerPlugin;
+class ConfigBuilder;
 struct ConfigResource;
+
+struct ConfigBuildResult {
+  an<ConfigData> data;
+  // 记录实际查询过的资源，包括缺失的可选补丁，便于跟踪后续新增和修复。
+  map<string, path> dependencies;
+  string error;
+  map<string, string> checksums;
+};
+
+RIME_DLL ConfigBuildResult BuildConfigInMemory(ResourceResolver* resolver,
+                                               const string& config_id);
 
 struct ConfigResourceProvider {
   RIME_DLL static const ResourceType kDefaultResourceType;
@@ -119,6 +132,15 @@ class ConfigComponent : public ConfigComponentBase {
     setup(&loader_);
   }
 
+  Config* Create(const string& file_name) override {
+    // 构建器的调用者已经判定需要重编，旧产物仍被持有也不能命中缓存。
+    if constexpr (std::is_same_v<Loader, ConfigBuilder>) {
+      auto data = LoadConfig(resource_resolver_->ToResourceId(file_name));
+      return data ? new Config(data) : nullptr;
+    }
+    return ConfigComponentBase::Create(file_name);
+  }
+
  private:
   an<ConfigData> LoadConfig(const string& config_id) override {
     return loader_.LoadConfig(resource_resolver_.get(), config_id);
@@ -142,6 +164,8 @@ class ConfigBuilder {
   RIME_DLL virtual ~ConfigBuilder();
   RIME_DLL an<ConfigData> LoadConfig(ResourceResolver* resource_resolver,
                                      const string& config_id);
+  ConfigBuildResult Build(ResourceResolver* resolver, const string& config_id);
+  void InstallStandardPlugins();
   void InstallPlugin(ConfigCompilerPlugin* plugin);
   bool ApplyPlugins(ConfigCompiler* compiler, an<ConfigResource> resource);
 

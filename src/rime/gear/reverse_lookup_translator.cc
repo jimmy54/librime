@@ -124,9 +124,8 @@ void ReverseLookupTranslator::Initialize() {
   if (auto* component = Dictionary::Require("dictionary")) {
     dict_.reset(component->Create(ticket));
   }
-  if (dict_) {
-    dict_->Load();
-  } else {
+  if (!dict_ || !dict_->Load()) {
+    dict_.reset();
     return;
   }
   auto* rev_component =
@@ -138,9 +137,8 @@ void ReverseLookupTranslator::Initialize() {
   config->GetString(name_space_ + "/target", &rev_target);
   Ticket rev_ticket(engine_, rev_target);
   rev_dict_.reset(rev_component->Create(rev_ticket));
-  if (rev_dict_) {
-    rev_dict_->Load();
-  }
+  if (rev_dict_ && !rev_dict_->Load())
+    rev_dict_.reset();
 }
 
 an<Translation> ReverseLookupTranslator::Query(const string& input,

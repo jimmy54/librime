@@ -19,6 +19,7 @@
 #include <rime/engine.h>
 #include <rime/gear/opencc.h>
 #include <rime/gear/simplifier.h>
+#include <rime/live_resources.h>
 #include <rime/schema.h>
 #include <rime/service.h>
 #include <rime/translation.h>
@@ -172,6 +173,9 @@ Simplifier* SimplifierComponent::Create(const Ticket& ticket) {
   if (opencc_config.empty()) {
     opencc_config = "t2s.json";  // default opencc config file
   }
+  // 同名 JSON 或词表也可能换版。动态会话直接使用随配置发布的转换器。
+  if (auto current = ResolveLiveOpencc(opencc_config))
+    return new Simplifier(ticket, std::move(current));
   opencc = opencc_map_[opencc_config].lock();
   if (opencc) {
     return new Simplifier(ticket, opencc);

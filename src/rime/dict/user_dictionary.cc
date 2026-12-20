@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <filesystem>
+#include <stdexcept>
 
 #include <boost/algorithm/string.hpp>
 #include <boost/container/small_vector.hpp>
@@ -17,10 +19,13 @@
 #include <rime/algo/syllabifier.h>
 #include <rime/common.h>
 #include <rime/dict/db.h>
+#include <rime/dict/level_db.h>
 #include <rime/dict/table.h>
 #include <rime/dict/user_dictionary.h>
 #include <rime/dict/vocabulary.h>
+#include <rime/engine.h>
 #include <rime/language.h>
+#include <rime/live_resources.h>
 #include <rime/schema.h>
 #include <rime/service.h>
 #include <rime/ticket.h>
@@ -185,6 +190,19 @@ bool UserDictionary::Load() {
     return false;
   }
   return FetchTickCount() || Initialize();
+}
+
+bool UserDictionary::LoadForLiveConfig() {
+  if (!db_ || db_->disabled())
+    return false;
+  // 动态配置的试用不能触发后台恢复。原库可能仍有其他读者或写入者。
+  if (!db_->loaded() && !db_->OpenForLiveConfig())
+    return false;
+  // 只读短语表通常没有 /tick。已有但损坏的学习计数不能重置。
+  if (FetchTickCount() || db_->readonly())
+    return true;
+  string value;
+  return !db_->MetaFetch("/tick", &value) && Initialize();
 }
 
 bool UserDictionary::loaded() const {
@@ -557,16 +575,19 @@ bool UserDictionary::NewTransaction() {
   return true;
 }
 
-bool UserDictionary::RevertRecentTransaction() {
+bool UserDictionary::CanRevertRecentTransaction() const {
   auto db = As<Transactional>(db_);
-  if (!db || !loaded() || !db->in_transaction())
-    return false;
   // only the transaction this dictionary opened, if it is still open: another
   // session may have committed it and opened its own since
-  if (db->transaction_id() != transaction_id_)
+  return db && loaded() && db->in_transaction() &&
+         db->transaction_id() == transaction_id_ &&
+         time(nullptr) - transaction_time_ <= 3 /*seconds*/;
+}
+
+bool UserDictionary::RevertRecentTransaction() {
+  if (!CanRevertRecentTransaction())
     return false;
-  if (time(nullptr) - transaction_time_ > 3 /*seconds*/)
-    return false;
+  auto db = As<Transactional>(db_);
   if (!db->AbortTransaction())
     return false;
   // the tick count was rolled back with the transaction
@@ -659,16 +680,37 @@ UserDictionaryComponent::UserDictionaryComponent() = default;
 
 UserDictionary* UserDictionaryComponent::Create(const string& dict_name,
                                                 const string& db_class) {
-  auto db = db_pool_[dict_name].lock();
-  if (!db) {
-    auto* component = Db::Require(db_class);
-    if (!component) {
-      LOG(ERROR) << "undefined db class '" << db_class << "'.";
-      return nullptr;
-    }
-    db.reset(component->Create(dict_name));
-    db_pool_[dict_name] = db;
+  if (db_class == "stabledb") {
+    if (auto table = ResolveLiveStableDb(dict_name))
+      return new UserDictionary(dict_name, std::move(table));
   }
+  auto* component = Db::Require(db_class);
+  if (!component) {
+    LOG(ERROR) << "undefined db class '" << db_class << "'.";
+    return nullptr;
+  }
+  an<Db> db(component->Create(dict_name));
+  if (!db)
+    return nullptr;
+  // 同名不同格式不能共用对象。userdb 和 leveldb 在内置实现中打开同一
+  // LevelDB 目录，旧会话退出前必须共用连接，避免重入文件锁或丢失撤销。
+  const auto backend =
+      db_class == "userdb" && Is<LevelDb>(db) ? "leveldb" : db_class;
+  std::error_code ec;
+  path file = std::filesystem::weakly_canonical(db->file_path(), ec);
+  if (ec || file.empty())
+    file = db->file_path().empty() ? path(dict_name) : db->file_path();
+  for (auto it = db_pool_.begin(); it != db_pool_.end();) {
+    if (it->second.expired())
+      it = db_pool_.erase(it);
+    else
+      ++it;
+  }
+  auto& slot = db_pool_[{backend, file}];
+  if (auto existing = slot.lock())
+    db = std::move(existing);
+  else
+    slot = db;
   return new UserDictionary(dict_name, db);
 }
 
@@ -691,12 +733,14 @@ UserDictionary* UserDictionaryComponent::Create(const Ticket& ticket) {
                << ticket.schema->schema_id() << "'.";
     return nullptr;
   }
+  if (dict_name.empty())
+    return nullptr;
   string db_class("userdb");
-  if (config->GetString(ticket.name_space + "/db_class", &db_class)) {
-    // user specified db class
-  }
-  // obtain userdb object
-  return Create(dict_name, db_class);
+  config->GetString(ticket.name_space + "/db_class", &db_class);
+  auto* result = Create(dict_name, db_class);
+  if (!result && ticket.engine && ticket.engine->IsPreparingLiveConfig())
+    throw std::runtime_error("无法创建用户词库 " + db_class + "/" + dict_name);
+  return result;
 }
 
 }  // namespace rime

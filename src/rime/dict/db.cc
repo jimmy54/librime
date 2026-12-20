@@ -41,6 +41,23 @@ path DbComponentBase::DbFilePath(const string& name,
 Db::Db(const path& file_path, const string& name)
     : name_(name), file_path_(file_path) {}
 
+// 仅当前线程正在试开的实例使用严格策略。嵌套调用和异常都恢复原作用域，
+// 不改变 Db 的对象布局，也不干扰后台显式恢复。
+static thread_local const Db* opening_live_db = nullptr;
+
+bool Db::OpenForLiveConfig() {
+  struct Restore {
+    const Db* previous;
+    ~Restore() { opening_live_db = previous; }
+  } restore{opening_live_db};
+  opening_live_db = this;
+  return Open();
+}
+
+bool Db::opening_for_live_config() const {
+  return opening_live_db == this;
+}
+
 bool Db::Exists() const {
   return std::filesystem::exists(file_path());
 }

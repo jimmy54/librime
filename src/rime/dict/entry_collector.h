@@ -65,6 +65,7 @@ using EntryBuffer = std::deque<T>;
 
 class PresetVocabulary;
 class DictSettings;
+class ResourceResolver;
 
 class EntryCollector : public PhraseCollector {
  public:
@@ -83,6 +84,11 @@ class EntryCollector : public PhraseCollector {
   ~EntryCollector() override;
 
   void Configure(DictSettings* settings);
+  // 私有构建使用自己的源目录，读取失败时整批终止。
+  void ConfigureIsolated(DictSettings* settings,
+                         ResourceResolver* source,
+                         const function<bool()>& cancelled);
+  void CheckCancelled() const;
   // Collect all tables in one batch; temporary encoding data is released after.
   void Collect(const vector<path>& dict_files);
 
@@ -124,6 +130,8 @@ class EntryCollector : public PhraseCollector {
   size_t line_number;
   bool deduplicated_ = false;
   bool words_built_ = false;
+  ResourceResolver* source_ = nullptr;
+  function<bool()> cancelled_;
 };
 
 }  // namespace rime

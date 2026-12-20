@@ -16,6 +16,8 @@ namespace rime {
 struct ConfigResource : ConfigItemRef {
   string resource_id;
   an<ConfigData> data;
+  path source_path;
+  string checksum;
   bool loaded = false;
 
   ConfigResource(const string& _id, an<ConfigData> _data)
@@ -63,6 +65,8 @@ class ConfigCompiler {
   an<ConfigResource> GetCompiledResource(const string& resource_id) const;
   an<ConfigResource> Compile(const string& file_name);
   bool Link(an<ConfigResource> target);
+  void ReportError(string message);
+  const string& error() const;
 
   bool blocking(const string& full_path) const;
   bool pending(const string& full_path) const;

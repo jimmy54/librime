@@ -38,6 +38,13 @@ class Processor : public Class<Processor, const Ticket&> {
   string name_space_;
 };
 
+// 条件禁用后，组件将收不到对应的抬键。仅需要追踪按键的组件实现此接口。
+class PendingKeyProcessor {
+ public:
+  virtual ~PendingKeyProcessor() = default;
+  virtual void CancelPendingKeys() = 0;
+};
+
 }  // namespace rime
 
 #endif  // RIME_PROCESSOR_H_

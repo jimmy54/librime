@@ -55,6 +55,7 @@ class RIME_DLL UserDictionary : public Class<UserDictionary, const Ticket&> {
 
   void Attach(const an<Table>& table, const an<Prism>& prism);
   bool Load();
+  bool LoadForLiveConfig();
   bool loaded() const;
   bool readonly() const;
 
@@ -75,6 +76,7 @@ class RIME_DLL UserDictionary : public Class<UserDictionary, const Ticket&> {
   bool UpdateTickCount(TickCount increment);
 
   bool NewTransaction();
+  bool CanRevertRecentTransaction() const;
   bool RevertRecentTransaction();
   bool CommitPendingTransaction();
 
@@ -126,7 +128,7 @@ class UserDictionaryComponent : public UserDictionary::Component {
   UserDictionary* Create(const string& dict_name, const string& db_class);
 
  private:
-  hash_map<string, weak<Db>> db_pool_;
+  map<pair<string, path>, weak<Db>> db_pool_;
 };
 
 }  // namespace rime

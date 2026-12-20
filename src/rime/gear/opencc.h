@@ -27,7 +27,9 @@ class RIME_DLL Opencc {
   virtual bool ConvertText(const string& text, string* simplified);
 
  private:
+  friend class LiveOpenccLoaderImpl;
   void Initialize();
+  void Load(const string& json);
 
   bool initialized_;
   path config_path_;

@@ -14,8 +14,13 @@
 #include <rime/gear/translator_commons.h>
 #include <rime/key_event.h>
 #include <rime/language.h>
+#include <rime/live_index.h>
+#include <rime/live_resources.h>
 #include <rime/schema.h>
+#include <rime/service.h>
 #include <rime/ticket.h>
+
+#include <stdexcept>
 
 namespace rime {
 
@@ -61,15 +66,26 @@ Memory::Memory(const Ticket& ticket) {
 
   if (auto* dictionary = Dictionary::Require("dictionary")) {
     dict_.reset(dictionary->Create(ticket));
-    if (dict_)
-      dict_->Load();
+    if (dict_ && !dict_->Load() && HasLiveIndexes()) {
+      if (ticket.engine->IsPreparingLiveConfig())
+        throw std::runtime_error("无法载入动态词典 " + dict_->name());
+      // 手动切换方案时引擎已原地更新，不能抛出异常或继续使用部分载入的词典。
+      dict_.reset();
+    }
   }
 
   if (auto* user_dictionary = UserDictionary::Require("user_dictionary")) {
     user_dict_.reset(user_dictionary->Create(ticket));
     if (user_dict_) {
-      user_dict_->Load();
-      if (dict_)
+      if (!Service::instance().live_config()) {
+        user_dict_->Load();
+      } else if (!user_dict_->LoadForLiveConfig()) {
+        if (ticket.engine->IsPreparingLiveConfig())
+          throw LiveDbOpenError("无法打开用户词库 " + user_dict_->name());
+        // 手动切换允许退回主表。即使数据库已经打开，损坏的元数据也不应被写回。
+        user_dict_.reset();
+      }
+      if (dict_ && user_dict_)
         user_dict_->Attach(dict_->primary_table(), dict_->prism());
     }
   }
@@ -88,9 +104,17 @@ Memory::Memory(const Ticket& ticket) {
       [this](Context* ctx) { OnDeleteEntry(ctx); });
   unhandled_key_connection_ = ctx->unhandled_key_notifier().connect(
       [this](Context* ctx, const KeyEvent& key) { OnUnhandledKey(ctx, key); });
+  // 析构会提交本会话的未决事务。让原引擎继续接收可撤销的退格键。
+  if (user_dict_) {
+    reload_connection_ = ctx->reload_guard().connect([this](bool* allowed) {
+      if (user_dict_->CanRevertRecentTransaction())
+        *allowed = false;
+    });
+  }
 }
 
 Memory::~Memory() {
+  reload_connection_.disconnect();
   commit_connection_.disconnect();
   delete_connection_.disconnect();
   unhandled_key_connection_.disconnect();

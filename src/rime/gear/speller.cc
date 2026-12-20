@@ -15,6 +15,7 @@
 #include <rime/gear/speller.h>
 #include <rime/key_event.h>
 #include <rime/key_table.h>
+#include <rime/live_config.h>
 #include <rime/menu.h>
 #include <rime/schema.h>
 
@@ -113,6 +114,12 @@ ProcessResult Speller::ProcessKeyEvent(const KeyEvent& key_event) {
   bool is_initial = belongs_to(ch, initials_);
   if (!is_initial && expecting_an_initial(ctx, alphabet_, finals_)) {
     return kNoop;
+  }
+  // 未接入正式翻译器时，没有候选不代表无效编码。预览也不能触发自动选字。
+  if (LiveConfigScope::IsStartup()) {
+    ctx->PushInput(ch);
+    ctx->BeginEditing();
+    return kAccepted;
   }
   // handles input beyond max_code_length when auto_select is false.
   if (is_initial && AutoSelectAtMaxCodeLength(ctx)) {

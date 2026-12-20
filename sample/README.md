@@ -48,16 +48,16 @@ build/sample/test/sample_test
 ## Play with sample_console
 
 `trivial_translator` converts pinyin to Chinese numbers.
-A sample Rime schema is set up in `build/bin/sample.schema.yaml` to utilize
-the translator.
+构建时会把示例方案放在 `build/bin/sample-data`。在 `build/bin` 运行时，
+示例使用独立的数据目录和动态缓存，普通控制台仍可使用朙月拼音和仓颉。
 
 Build the console app and try it with a random number in pinyin:
 
 ``` shell
 cmake --build build --target sample_console
 
-cd build/sample/bin
-echo "yibaiershisanwansiqianlingwushiliu" | ./sample_console
+cd build/bin
+echo "yibaiershisanwansiqianlingwushiliu{space}" | ./sample_console
 ```
 
 ## Build as standard Rime plugin

@@ -9,6 +9,7 @@
 #include <rime/context.h>
 #include <rime/deployer.h>
 #include <rime/key_event.h>
+#include <rime/live_config.h>
 #include <rime/menu.h>
 #include <rime/module.h>
 #include <rime/registry.h>
@@ -16,6 +17,7 @@
 #include <rime/service.h>
 #include <rime/setup.h>
 #include <rime/signature.h>
+#include <rime/switcher.h>
 #include <rime/switches.h>
 
 using namespace rime;
@@ -69,6 +71,20 @@ RIME_DEPRECATED void RimeFinalize() {
   ModuleManager::instance().UnloadModules();
 }
 
+static Bool RimeGetLiveConfigStatus(RimeLiveConfigStatus* status) {
+  const auto* live = Service::instance().live_config();
+  if (!live || !status)
+    return False;
+  // 保留只含 revision 和 error 的旧版状态结构体，拒绝截断的尾字段。
+  constexpr int legacy_size =
+      offsetof(RimeLiveConfigStatus, ready) - sizeof(int);
+  if (status->data_size != legacy_size &&
+      status->data_size < static_cast<int>(sizeof(*status) - sizeof(int)))
+    return False;
+  live->GetStatus(status);
+  return True;
+}
+
 RIME_DEPRECATED Bool RimeStartMaintenance(Bool full_check) {
   LoadModules(kDeployerModules);
   Deployer& deployer(Service::instance().deployer());
@@ -111,6 +127,13 @@ RIME_DEPRECATED void RimeJoinMaintenanceThread() {
 
 // deployment
 
+// 默认启动无需加载部署工具。保留旧入口按需使用它们，也允许已注册的自定义任务。
+static bool ensure_deployment_task(const char* name) {
+  if (!DeploymentTask::Require(name))
+    LoadModules(kDeployerModules);
+  return DeploymentTask::Require(name) != nullptr;
+}
+
 RIME_DEPRECATED void RimeDeployerInitialize(RimeTraits* traits) {
   SetupDeployer(traits);
   LoadModules(RIME_PROVIDED(traits, modules) ? traits->modules
@@ -118,11 +141,15 @@ RIME_DEPRECATED void RimeDeployerInitialize(RimeTraits* traits) {
 }
 
 RIME_DEPRECATED Bool RimePrebuildAllSchemas() {
+  if (!ensure_deployment_task("prebuild_all_schemas"))
+    return False;
   Deployer& deployer(Service::instance().deployer());
   return Bool(deployer.RunTask("prebuild_all_schemas"));
 }
 
 RIME_DEPRECATED Bool RimeDeployWorkspace() {
+  if (!ensure_deployment_task("workspace_update"))
+    return False;
   Deployer& deployer(Service::instance().deployer());
   return Bool(deployer.RunTask("installation_update") &&
               deployer.RunTask("workspace_update") &&
@@ -131,18 +158,25 @@ RIME_DEPRECATED Bool RimeDeployWorkspace() {
 }
 
 RIME_DEPRECATED Bool RimeDeploySchema(const char* schema_file) {
+  if (!schema_file || !ensure_deployment_task("schema_update"))
+    return False;
   Deployer& deployer(Service::instance().deployer());
   return Bool(deployer.RunTask("schema_update", path(schema_file)));
 }
 
 RIME_DEPRECATED Bool RimeDeployConfigFile(const char* file_name,
                                           const char* version_key) {
+  if (!file_name || !version_key ||
+      !ensure_deployment_task("config_file_update"))
+    return False;
   Deployer& deployer(Service::instance().deployer());
   TaskInitializer args(make_pair<string, string>(file_name, version_key));
   return Bool(deployer.RunTask("config_file_update", args));
 }
 
 RIME_DEPRECATED Bool RimeSyncUserData() {
+  if (!ensure_deployment_task("user_dict_sync"))
+    return False;
   Service::instance().CleanupAllSessions();
   Deployer& deployer(Service::instance().deployer());
   deployer.ScheduleTask("installation_update");
@@ -158,7 +192,7 @@ RIME_DEPRECATED RimeSessionId RimeCreateSession() {
 }
 
 RIME_DEPRECATED Bool RimeFindSession(RimeSessionId session_id) {
-  return Bool(session_id && Service::instance().GetSession(session_id));
+  return Bool(session_id && Service::instance().FindSession(session_id));
 }
 
 RIME_DEPRECATED Bool RimeDestroySession(RimeSessionId session_id) {
@@ -185,16 +219,18 @@ RIME_DEPRECATED Bool RimeProcessKey(RimeSessionId session_id,
 }
 
 RIME_DEPRECATED Bool RimeCommitComposition(RimeSessionId session_id) {
-  an<Session> session(Service::instance().GetSession(session_id));
-  if (!session)
+  an<Session> session(Service::instance().FindSession(session_id));
+  if (!session || !session->PrepareCandidates(true))
     return False;
+  LiveConfigScope scope(session->config_version());
   return Bool(session->CommitComposition());
 }
 
 RIME_DEPRECATED void RimeClearComposition(RimeSessionId session_id) {
-  an<Session> session(Service::instance().GetSession(session_id));
+  an<Session> session(Service::instance().FindSession(session_id));
   if (!session)
     return;
+  LiveConfigScope scope(session->config_version());
   session->ClearComposition();
 }
 
@@ -218,12 +254,13 @@ RIME_DEPRECATED Bool RimeGetContext(RimeSessionId session_id,
   if (!context || context->data_size <= 0)
     return False;
   RIME_STRUCT_CLEAR(*context);
-  an<Session> session(Service::instance().GetSession(session_id));
-  if (!session)
+  an<Session> session(Service::instance().FindSession(session_id));
+  if (!session || !session->PrepareCandidates())
     return False;
+  LiveConfigScope scope(session->config_version());
   Context* ctx = session->context();
   if (!ctx)
-    return False;
+    return True;  // 首次输入前的空会话，输出结构已清零。
   if (ctx->IsComposing()) {
     Preedit preedit = ctx->GetPreedit();
     context->composition.length = preedit.text.length();
@@ -315,7 +352,7 @@ RIME_DEPRECATED Bool RimeGetCommit(RimeSessionId session_id,
   if (!commit)
     return False;
   RIME_STRUCT_CLEAR(*commit);
-  an<Session> session(Service::instance().GetSession(session_id));
+  an<Session> session(Service::instance().FindSession(session_id));
   if (!session)
     return False;
   const string& commit_text(session->commit_text());
@@ -344,7 +381,9 @@ RIME_DEPRECATED Bool RimeGetStatus(RimeSessionId session_id,
   an<Session> session(Service::instance().GetSession(session_id));
   if (!session)
     return False;
+  session->RefreshStartup();
   Schema* schema = session->schema();
+  LiveConfigScope scope(session->config_version());
   Context* ctx = session->context();
   if (!schema || !ctx)
     return False;
@@ -373,20 +412,36 @@ RIME_DEPRECATED Bool RimeFreeStatus(RIME_FLAVORED(RimeStatus) * status) {
 
 // accessing candidate list
 
+// 迭代器的公开布局保持不变。菜单可能因取消输入或显式切换而失效，
+// 用弱引用检测失效，不让外部句柄延长服务及用户数据库的生命周期。
+struct CandidateCursor {
+  CandidateCursor(const an<Session>& owner, const an<Menu>& candidates)
+      : session(owner), menu(candidates) {
+    owner->BeginCandidateList();
+  }
+  ~CandidateCursor() {
+    if (auto owner = session.lock())
+      owner->EndCandidateList();
+  }
+  weak<Session> session;
+  weak<Menu> menu;
+};
+
 RIME_DEPRECATED Bool
 RimeCandidateListFromIndex(RimeSessionId session_id,
                            RimeCandidateListIterator* iterator,
                            int index) {
   if (!iterator)
     return False;
-  an<Session> session(Service::instance().GetSession(session_id));
-  if (!session)
+  an<Session> session(Service::instance().FindSession(session_id));
+  if (!session || !session->PrepareCandidates())
     return False;
+  LiveConfigScope scope(session->config_version());
   Context* ctx = session->context();
   if (!ctx || !ctx->HasMenu())
     return False;
   memset(iterator, 0, sizeof(RimeCandidateListIterator));
-  iterator->ptr = ctx->composition().back().menu.get();
+  iterator->ptr = new CandidateCursor(session, ctx->composition().back().menu);
   iterator->index = index - 1;
   return True;
 }
@@ -399,11 +454,14 @@ RimeCandidateListBegin(RimeSessionId session_id,
 
 RIME_DEPRECATED Bool
 RimeCandidateListNext(RimeCandidateListIterator* iterator) {
-  if (!iterator)
+  if (!iterator || !iterator->ptr)
     return False;
-  Menu* menu = reinterpret_cast<Menu*>(iterator->ptr);
-  if (!menu)
+  auto* cursor = static_cast<CandidateCursor*>(iterator->ptr);
+  auto session = cursor->session.lock();
+  auto menu = cursor->menu.lock();
+  if (!session || !menu)
     return False;
+  LiveConfigScope scope(session->config_version());
   ++iterator->index;
   if (auto cand = menu->GetCandidateAt((size_t)iterator->index)) {
     delete[] iterator->candidate.text;
@@ -417,6 +475,7 @@ RimeCandidateListNext(RimeCandidateListIterator* iterator) {
 RIME_DEPRECATED void RimeCandidateListEnd(RimeCandidateListIterator* iterator) {
   if (!iterator)
     return;
+  delete static_cast<CandidateCursor*>(iterator->ptr);
   delete[] iterator->candidate.text;
   delete[] iterator->candidate.comment;
   memset(iterator, 0, sizeof(RimeCandidateListIterator));
@@ -430,6 +489,7 @@ RIME_DEPRECATED void RimeSetOption(RimeSessionId session_id,
   an<Session> session(Service::instance().GetSession(session_id));
   if (!session)
     return;
+  LiveConfigScope scope(session->config_version());
   Context* ctx = session->context();
   if (!ctx)
     return;
@@ -441,6 +501,7 @@ RIME_DEPRECATED Bool RimeGetOption(RimeSessionId session_id,
   an<Session> session(Service::instance().GetSession(session_id));
   if (!session)
     return False;
+  LiveConfigScope scope(session->config_version());
   Context* ctx = session->context();
   if (!ctx)
     return False;
@@ -453,6 +514,7 @@ RIME_DEPRECATED void RimeSetProperty(RimeSessionId session_id,
   an<Session> session(Service::instance().GetSession(session_id));
   if (!session)
     return;
+  LiveConfigScope scope(session->config_version());
   Context* ctx = session->context();
   if (!ctx)
     return;
@@ -466,6 +528,7 @@ RIME_DEPRECATED Bool RimeGetProperty(RimeSessionId session_id,
   an<Session> session(Service::instance().GetSession(session_id));
   if (!session)
     return False;
+  LiveConfigScope scope(session->config_version());
   Context* ctx = session->context();
   if (!ctx)
     return False;
@@ -481,6 +544,10 @@ RIME_DEPRECATED Bool RimeGetSchemaList(RimeSchemaList* output) {
     return False;
   output->size = 0;
   output->list = NULL;
+  if (auto* live = Service::instance().live_config();
+      live && !live->AwaitStartup())
+    return False;
+  LiveConfigScope scope(LiveConfig::Latest());
   Schema default_schema;
   Config* config = default_schema.config();
   if (!config)
@@ -489,14 +556,7 @@ RIME_DEPRECATED Bool RimeGetSchemaList(RimeSchemaList* output) {
   if (!schema_list || schema_list->size() == 0)
     return False;
   output->list = new RimeSchemaListItem[schema_list->size()];
-  for (size_t i = 0; i < schema_list->size(); ++i) {
-    an<ConfigMap> item = As<ConfigMap>(schema_list->GetAt(i));
-    if (!item)
-      continue;
-    an<ConfigValue> schema_property = item->GetValue("schema");
-    if (!schema_property)
-      continue;
-    const string& schema_id(schema_property->str());
+  auto add_schema = [&](const string& schema_id) {
     RimeSchemaListItem& x(output->list[output->size]);
     x.schema_id = new char[schema_id.length() + 1];
     strcpy(x.schema_id, schema_id.c_str());
@@ -505,6 +565,16 @@ RIME_DEPRECATED Bool RimeGetSchemaList(RimeSchemaList* output) {
     strcpy(x.name, schema.schema_name().c_str());
     x.reserved = NULL;
     ++output->size;
+    return true;
+  };
+  if (LiveConfigScope::Active()) {
+    Switcher::ForEachSchemaListEntry(config, add_schema);
+  } else {
+    for (const auto& entry : *schema_list) {
+      auto row = As<ConfigMap>(entry);
+      if (auto id = row ? row->GetValue("schema") : nullptr)
+        add_schema(id->str());
+    }
   }
   if (output->size == 0) {
     delete[] output->list;
@@ -534,6 +604,7 @@ RIME_DEPRECATED Bool RimeGetCurrentSchema(RimeSessionId session_id,
   an<Session> session(Service::instance().GetSession(session_id));
   if (!session)
     return False;
+  session->RefreshStartup();
   Schema* schema = session->schema();
   if (!schema)
     return False;
@@ -545,10 +616,22 @@ RIME_DEPRECATED Bool RimeSelectSchema(RimeSessionId session_id,
                                       const char* schema_id) {
   if (!schema_id)
     return False;
+  // 允许传回引擎借出的字符指针。切换到新版本时原引擎可能被销毁。
+  const string requested(schema_id);
   an<Session> session(Service::instance().GetSession(session_id));
   if (!session)
     return False;
-  session->ApplySchema(new Schema(schema_id));
+  auto* live = Service::instance().live_config();
+  if (live && !live->HasBaseline()) {
+    // 刚发布首选方案时，指定的另一个方案可能仍在同一轮构建中。
+    if (!live->AwaitStartup(requested + ".schema"))
+      return False;
+    session->RefreshLiveConfig(requested.c_str());
+  }
+  LiveConfigScope scope(session->config_version());
+  if (live && !live->CanSelectSchema(requested))
+    return False;
+  session->ApplySchema(new Schema(requested));
   return True;
 }
 
@@ -562,9 +645,17 @@ static Bool open_config_in_component(const char* config_component,
   Config::Component* cc = Config::Require(config_component);
   if (!cc)
     return False;
+  // 全局读取解除旧会话绑定，由配置组件在首次发布后选取最新视图。
+  LiveConfigScope scope(nullptr);
   Config* c = cc->Create(config_id);
   if (!c)
     return False;
+  if (auto* live = Service::instance().live_config();
+      live && !live->HasBaseline() && strcmp(config_component, "user_config") &&
+      !c->GetItem("/")) {
+    delete c;
+    return False;
+  }
   config->ptr = (void*)c;
   return True;
 }
@@ -787,7 +878,7 @@ RIME_DEPRECATED Bool RimeSimulateKeySequence(RimeSessionId session_id,
 }
 
 RIME_DEPRECATED Bool RimeRunTask(const char* task_name) {
-  if (!task_name)
+  if (!task_name || !ensure_deployment_task(task_name))
     return False;
   Deployer& deployer(Service::instance().deployer());
   return Bool(deployer.RunTask(task_name));
@@ -978,9 +1069,10 @@ RIME_DEPRECATED size_t RimeConfigListSize(RimeConfig* config, const char* key) {
 static bool do_with_candidate(RimeSessionId session_id,
                               size_t index,
                               bool (Context::*verb)(size_t index)) {
-  an<Session> session(Service::instance().GetSession(session_id));
-  if (!session)
+  an<Session> session(Service::instance().FindSession(session_id));
+  if (!session || !session->PrepareCandidates(true))
     return false;
+  LiveConfigScope scope(session->config_version());
   Context* ctx = session->context();
   if (!ctx)
     return false;
@@ -991,9 +1083,10 @@ static bool do_with_candidate_on_current_page(
     RimeSessionId session_id,
     size_t index,
     bool (Context::*verb)(size_t index)) {
-  an<Session> session(Service::instance().GetSession(session_id));
-  if (!session)
+  an<Session> session(Service::instance().FindSession(session_id));
+  if (!session || !session->PrepareCandidates(true))
     return false;
+  LiveConfigScope scope(session->config_version());
   Context* ctx = session->context();
   if (!ctx || !ctx->HasMenu())
     return false;
@@ -1009,9 +1102,10 @@ static bool do_with_candidate_on_current_page(
 }
 
 static Bool RimeChangePage(RimeSessionId session_id, Bool backward) {
-  an<Session> session(Service::instance().GetSession(session_id));
-  if (!session)
+  an<Session> session(Service::instance().FindSession(session_id));
+  if (!session || !session->PrepareCandidates())
     return False;
+  LiveConfigScope scope(session->config_version());
   Context* ctx = session->context();
   if (!ctx || !ctx->HasMenu())
     return False;
@@ -1056,9 +1150,10 @@ static Bool RimeGetCandidatePreview(RimeSessionId session_id,
     return False;
   RIME_STRUCT_CLEAR(*preview);
 
-  an<Session> session(Service::instance().GetSession(session_id));
-  if (!session)
+  an<Session> session(Service::instance().FindSession(session_id));
+  if (!session || !session->PrepareCandidates())
     return False;
+  LiveConfigScope scope(session->config_version());
   Context* ctx = session->context();
   if (!ctx)
     return False;
@@ -1109,30 +1204,34 @@ RIME_DEPRECATED Bool RimeDeleteCandidateOnCurrentPage(RimeSessionId session_id,
 }
 
 static const char* RimeGetInput(RimeSessionId session_id) {
-  an<Session> session(Service::instance().GetSession(session_id));
+  an<Session> session(Service::instance().FindSession(session_id));
   if (!session)
     return NULL;
+  LiveConfigScope scope(session->config_version());
   Context* ctx = session->context();
-  if (!ctx)
-    return NULL;
-  return ctx->input().c_str();
+  return ctx ? ctx->input().c_str() : "";
 }
 
 RIME_DEPRECATED Bool RimeSetInput(RimeSessionId session_id, const char* input) {
   an<Session> session(Service::instance().GetSession(session_id));
-  if (!session)
+  if (!session || !input)
     return False;
+  // 调用方可能直接传回 get_input 借出的旧缓冲区。
+  string value(input);
+  session->RefreshLiveConfig();
+  LiveConfigScope scope(session->config_version());
   Context* ctx = session->context();
   if (!ctx)
     return False;
-  ctx->set_input(input);
+  ctx->set_input(value);
   return True;
 }
 
 static size_t RimeGetCaretPos(RimeSessionId session_id) {
-  an<Session> session(Service::instance().GetSession(session_id));
+  an<Session> session(Service::instance().FindSession(session_id));
   if (!session)
     return 0;
+  LiveConfigScope scope(session->config_version());
   Context* ctx = session->context();
   if (!ctx)
     return 0;
@@ -1140,9 +1239,10 @@ static size_t RimeGetCaretPos(RimeSessionId session_id) {
 }
 
 static void RimeSetCaretPos(RimeSessionId session_id, size_t caret_pos) {
-  an<Session> session(Service::instance().GetSession(session_id));
+  an<Session> session(Service::instance().FindSession(session_id));
   if (!session)
     return;
+  LiveConfigScope scope(session->config_version());
   Context* ctx = session->context();
   if (!ctx)
     return;
@@ -1284,6 +1384,7 @@ RIME_API RIME_FLAVORED(RimeApi) * RIME_FLAVORED(rime_get_api)() {
     s_api.get_candidate_preview = &RimeGetCandidatePreview;
     s_api.free_candidate_preview = &RimeFreeCandidatePreview;
     s_api.set_log_handler = &RimeSetLogHandler;
+    s_api.get_live_config_status = &RimeGetLiveConfigStatus;
   }
   return &s_api;
 }

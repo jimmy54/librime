@@ -29,6 +29,7 @@ Features
   - Spelling Algebra, a mechanism to create variant spelling, especially useful
     for Chinese dialects
   - Support for chord-typing with a generic Qwerty keyboard
+  - 启用线程时默认[从源文件自动启动并动态更新配置和词典](doc/live_config.md)，兼容原有部署接口。
 
 Install
 ===

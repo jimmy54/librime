@@ -35,3 +35,30 @@ add_dependencies(rime_test rime_test_data)
 add_test(NAME rime_test
   COMMAND rime_test
   WORKING_DIRECTORY ${rime_test_output_dir})
+
+if(ENABLE_THREADING)
+  # 这个进程独立控制全局服务的初始化、停止和重启。
+  add_executable(rime_live_config_test
+    live_config/live_config_test.cc
+    live_config/live_bootstrap_test.cc
+    live_config/live_grammar_test.cc
+    live_config/live_opencc_test.cc
+    live_config/live_settings_test.cc
+    live_config/live_userdb_test.cc
+    live_config/live_index_test.cc)
+  target_link_libraries(rime_live_config_test PRIVATE
+    ${rime_library} ${rime_dict_library} ${rime_gears_library}
+    ${rime_levers_library} ${rime_gtest_target})
+  if(BUILD_SEPARATE_LIBS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # 分库构建时仍需保留依靠静态初始化注册的组件。
+    target_link_options(rime_live_config_test PRIVATE "LINKER:--no-as-needed")
+  endif()
+  target_compile_definitions(rime_live_config_test PRIVATE
+    RIME_OPENCC_DICT_DIR="${Opencc_DICT_DIR}"
+    RIME_MINIMAL_DATA_DIR="${PROJECT_SOURCE_DIR}/data/minimal")
+  if(BUILD_SHARED_LIBS)
+    target_compile_definitions(rime_live_config_test PRIVATE RIME_IMPORTS)
+  endif()
+  rime_setup_executable(rime_live_config_test ${rime_test_output_dir})
+  add_test(NAME rime_live_config_test COMMAND rime_live_config_test)
+endif()

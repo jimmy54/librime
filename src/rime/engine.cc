@@ -6,15 +6,19 @@
 //
 #include <cctype>
 #include <chrono>
+#include <stdexcept>
+#include <type_traits>
 
 #include <rime/common.h>
 #include <rime/composition.h>
 #include <rime/config/config_types.h>
+#include <rime/config/live_config_validation.h>
 #include <rime/context.h>
 #include <rime/engine.h>
 #include <rime/filter.h>
 #include <rime/formatter.h>
 #include <rime/key_event.h>
+#include <rime/live_config.h>
 #include <rime/menu.h>
 #include <rime/processor.h>
 #include <rime/schema.h>
@@ -84,13 +88,21 @@ template <typename T>
 inline void UpdateComponentConditions(vector<ComponentEntry<T>>& components,
                                       Context* ctx) {
   for (auto& entry : components) {
+    const bool was_enabled = entry.enabled;
     UpdateComponentEnabled(entry, ctx);
+    if constexpr (std::is_same_v<T, Processor>) {
+      if (was_enabled && !entry.enabled) {
+        if (auto* pending =
+                dynamic_cast<PendingKeyProcessor*>(entry.component.get()))
+          pending->CancelPendingKeys();
+      }
+    }
   }
 }
 
 class ConcreteEngine : public Engine {
  public:
-  ConcreteEngine();
+  ConcreteEngine(const string& schema_id = "", Engine* previous = nullptr);
   ~ConcreteEngine() override;
   bool ProcessKey(const KeyEvent& key_event) override {
     return ProcessKey(key_event, /* synthetic= */ false);
@@ -101,11 +113,17 @@ class ConcreteEngine : public Engine {
   void ApplySchema(Schema* schema) override;
   void CommitText(string text) override;
   void Compose(Context* ctx) override;
+  void AttachTranslations();
+  bool preparing_live_config() const { return preparing_live_config_; }
+  Schema* SwitcherSchema() const {
+    return switcher_ ? switcher_->schema() : nullptr;
+  }
 
  protected:
   bool ProcessKey(const KeyEvent& key_event, bool synthetic);
-  void InitializeComponents();
+  void InitializeComponents(bool reloading = false);
   void InitializeOptions();
+  void RestoreSessionState(const Engine& previous);
   void CalculateSegmentation(Segmentation* segments);
   void TranslateSegments(Segmentation* segments);
   void FormatText(string* text);
@@ -122,12 +140,36 @@ class ConcreteEngine : public Engine {
   vector<of<Formatter>> formatters_;
   vector<of<Processor>> post_processors_;
   an<Switcher> switcher_;
+  bool preparing_live_config_ = false;
 };
 
 // implementations
 
 Engine* Engine::Create() {
   return new ConcreteEngine;
+}
+
+Engine* Engine::CreateForReload(const string& schema_id, Engine* previous) {
+  if (!previous || !previous->schema() || !previous->context() ||
+      schema_id.empty() || schema_id.front() == '.')
+    return nullptr;
+  return new ConcreteEngine(schema_id, previous);
+}
+
+bool Engine::CanReload() const {
+  bool allowed = true;
+  context_->reload_guard()(&allowed);
+  return allowed;
+}
+
+bool Engine::IsPreparingLiveConfig() const {
+  auto* engine = dynamic_cast<const ConcreteEngine*>(this);
+  return engine && engine->preparing_live_config();
+}
+
+Schema* Engine::switcher_schema() const {
+  auto* engine = dynamic_cast<const ConcreteEngine*>(this);
+  return engine ? engine->SwitcherSchema() : nullptr;
 }
 
 Engine::Engine() : schema_(new Schema), context_(new Context) {}
@@ -137,8 +179,17 @@ Engine::~Engine() {
   schema_.reset();
 }
 
-ConcreteEngine::ConcreteEngine() {
+ConcreteEngine::ConcreteEngine(const string& schema_id, Engine* previous) {
   LOG(INFO) << "starting engine.";
+  if (previous) {
+    // 在所有监听器和组件绑定之前恢复会话状态，避免产生伪造的切换通知。
+    // 不调用 ApplySchema 或 RestoreSavedOptions，也不回写 user.yaml。
+    schema_ = std::make_unique<Schema>(schema_id);
+    if (!schema_->config() || !schema_->config()->GetMap("engine"))
+      throw std::runtime_error("缺少方案引擎配置 " + schema_id);
+    InitializeOptions();
+    RestoreSessionState(*previous);
+  }
   // receive context notifications
   context_->commit_notifier().connect([this](Context* ctx) { OnCommit(ctx); });
   context_->select_notifier().connect([this](Context* ctx) { OnSelect(ctx); });
@@ -155,10 +206,78 @@ ConcreteEngine::ConcreteEngine() {
 
   switcher_ = New<Switcher>(this);
   // saved options should be loaded only once per input session
-  switcher_->RestoreSavedOptions();
+  if (!previous)
+    switcher_->RestoreSavedOptions();
 
-  InitializeComponents();
-  InitializeOptions();
+  preparing_live_config_ = previous || LiveConfigScope::HasOverrides();
+  InitializeComponents(preparing_live_config_);
+  preparing_live_config_ = false;
+  if (!previous)
+    InitializeOptions();
+}
+
+// 普通开关对应空集合，互斥开关对应同组的所有名字。组的顺序改变时
+// 仍可按名称迁移，组成员有增删时则整组沿用新方案的初始值。
+using SwitchGroups = map<string, an<set<string>>>;
+
+static SwitchGroups GetSwitchGroups(Config* config) {
+  SwitchGroups groups;
+  auto switches = config ? config->GetList("switches") : nullptr;
+  if (!switches)
+    return groups;
+  auto toggle = New<set<string>>();
+  for (const auto& item : *switches) {
+    auto row = As<ConfigMap>(item);
+    if (!row)
+      continue;
+    if (auto name = row->GetValue("name")) {
+      groups[name->str()] = toggle;
+    } else if (auto options = As<ConfigList>(row->Get("options"))) {
+      auto names = New<set<string>>();
+      for (const auto& option : *options) {
+        if (auto name = As<ConfigValue>(option))
+          names->insert(name->str());
+      }
+      for (const auto& name : *names)
+        groups[name] = names;
+    }
+  }
+  return groups;
+}
+
+void ConcreteEngine::RestoreSessionState(const Engine& previous) {
+  const auto& old = *previous.context();
+  const bool same_schema =
+      previous.schema()->schema_id() == schema_->schema_id();
+  const auto old_groups = GetSwitchGroups(previous.schema()->config());
+  const auto new_groups = GetSwitchGroups(schema_->config());
+  for (const auto& [name, value] : old.options()) {
+    // 组件自己建立 _auto_commit、_chord_typing 等临时状态。
+    if (!name.empty() && name.front() == '_')
+      continue;
+    auto before = old_groups.find(name);
+    auto after = new_groups.find(name);
+    if (name != "private_mode" && name != "ascii_mode" &&
+        (before != old_groups.end() || after != new_groups.end())) {
+      // 方案被移除时，尊重新方案的 reset，其余兼容选项与手动切换行为一致。
+      if ((!same_schema && context_->options().count(name)) ||
+          before == old_groups.end() || after == new_groups.end() ||
+          *before->second != *after->second)
+        continue;
+      // 原来的互斥组可能只记录了被选中的一项。
+      if (value) {
+        for (const auto& other : *after->second)
+          if (other != name)
+            context_->set_option(other, false);
+      }
+    }
+    context_->set_option(name, value);
+  }
+  for (const auto& [name, value] : old.properties()) {
+    if (name.empty() || name.front() != '_')
+      context_->set_property(name, value);
+  }
+  context_->commit_history() = old.commit_history();
 }
 
 ConcreteEngine::~ConcreteEngine() {
@@ -210,7 +329,14 @@ void ConcreteEngine::OnOptionUpdate(Context* ctx, const string& option) {
   UpdateComponentConditions(translators_, ctx);
   UpdateComponentConditions(filters_, ctx);
   // apply new option to active segment
-  if (ctx->IsComposing()) {
+  // 预览没有学习和用户库绑定。切换隐私模式、候选可见性或方向时，
+  // 保留正在显示的词，避免下一次点击落在另一版词典的同一位置。
+  const bool keep_preview =
+      LiveConfigScope::IsStartup() && ctx->HasMenu() &&
+      ctx->composition().back().HasTag("startup_lookup") &&
+      (option == "private_mode" || option == "_hide_candidate" ||
+       option == "_horizontal" || option == "_vertical" || option == "_linear");
+  if (ctx->IsComposing() && !keep_preview) {
     ctx->RefreshNonConfirmedComposition();
   }
   // notification
@@ -504,13 +630,19 @@ inline bool ParseComponentSpec(const an<ConfigItem>& item,
   return true;
 }
 
+bool ParseLiveComponentSpec(const an<ConfigItem>& item, string* prescription) {
+  ComponentEntry<Processor> entry;
+  return ParseComponentSpec(item, prescription, &entry);
+}
+
 template <typename T>
 inline void CreateComponentsFromList(
     Engine* engine,
     Config* config,
     const string& config_key,
     const string& component_type,
-    vector<ComponentEntry<T>>& target_collection) {
+    vector<ComponentEntry<T>>& target_collection,
+    bool reloading) {
   if (auto component_list = config->GetList(config_key)) {
     size_t n = component_list->size();
     for (size_t i = 0; i < n; ++i) {
@@ -520,13 +652,25 @@ inline void CreateComponentsFromList(
                                  &entry)) {
         LOG(ERROR) << "invalid " << component_type << " prescription at index "
                    << i << " in '" << config_key << "'";
+        if (reloading)
+          throw std::runtime_error("组件配置无效 " + config_key + "/" +
+                                   std::to_string(i));
         continue;
       }
       Ticket ticket{engine, component_type, prescription};
+      // 首轮只装入不依赖外部资源的标点翻译器。拼写、快捷键、分段和
+      // 编辑均由原方案的组件处理，词典和过滤器等校验完成后再装入。
+      if (LiveConfigScope::IsStartup() &&
+          ((std::is_same_v<T, Translator> &&
+            ticket.klass != "punct_translator") ||
+           std::is_same_v<T, Filter>))
+        continue;
       auto c = T::Require(ticket.klass);
       if (!c) {
         LOG(ERROR) << "error creating " << component_type << ": '"
                    << ticket.klass << "'";
+        if (reloading)
+          throw std::runtime_error("未注册组件 " + prescription);
         continue;
       }
       const auto create_start = std::chrono::steady_clock::now();
@@ -546,6 +690,8 @@ inline void CreateComponentsFromList(
       if (!component) {
         LOG(ERROR) << "error creating " << component_type << " from ticket: '"
                    << ticket.klass << "'";
+        if (reloading)
+          throw std::runtime_error("无法创建组件 " + prescription);
         continue;
       }
       an<T> instance(component);
@@ -556,7 +702,37 @@ inline void CreateComponentsFromList(
   }
 }
 
-void ConcreteEngine::InitializeComponents() {
+void Engine::FinishStartup() {
+  static_cast<ConcreteEngine*>(this)->AttachTranslations();
+}
+
+void ConcreteEngine::AttachTranslations() {
+  // 先在局部容器完成所有工厂调用。失败时不破坏正在编辑的组字。
+  decltype(translators_) translators;
+  decltype(filters_) filters;
+  auto* config = schema_->config();
+  preparing_live_config_ = true;
+  try {
+    CreateComponentsFromList<Translator>(this, config, "engine/translators",
+                                         "translator", translators, true);
+    CreateComponentsFromList<Filter>(this, config, "engine/filters", "filter",
+                                     filters, true);
+  } catch (...) {
+    preparing_live_config_ = false;
+    throw;
+  }
+  preparing_live_config_ = false;
+  // 首轮配置只有首选方案。发布后恢复实际方案列表，保留原按键处理器、
+  // 尚未抬起的修饰键、输入、光标和所有临时选项。
+  Schema defaults;
+  if (auto list = defaults.config()->GetList("schema_list"))
+    switcher_->schema()->config()->SetItem("schema_list", list);
+  translators_.swap(translators);
+  filters_.swap(filters);
+  context_->RefreshNonConfirmedComposition();
+}
+
+void ConcreteEngine::InitializeComponents(bool reloading) {
   processors_.clear();
   segmentors_.clear();
   translators_.clear();
@@ -581,13 +757,13 @@ void ConcreteEngine::InitializeComponents() {
 
   // Create components using inline template function
   CreateComponentsFromList<Processor>(this, config, "engine/processors",
-                                      "processor", processors_);
+                                      "processor", processors_, reloading);
   CreateComponentsFromList<Segmentor>(this, config, "engine/segmentors",
-                                      "segmentor", segmentors_);
+                                      "segmentor", segmentors_, reloading);
   CreateComponentsFromList<Translator>(this, config, "engine/translators",
-                                       "translator", translators_);
+                                       "translator", translators_, reloading);
   CreateComponentsFromList<Filter>(this, config, "engine/filters", "filter",
-                                   filters_);
+                                   filters_, reloading);
   // create formatters
   auto* c_formatter = Formatter::Require("shape_formatter");
   if (c_formatter) {

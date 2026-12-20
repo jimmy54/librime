@@ -8,12 +8,14 @@
 //
 #include <algorithm>
 #include <functional>
+#include <stdexcept>
 
 #include <rime/candidate.h>
 #include <rime/config.h>
 #include <rime/dict/vocabulary.h>
 #include <rime/gear/grammar.h>
 #include <rime/gear/poet.h>
+#include <rime/live_resources.h>
 
 namespace rime {
 
@@ -72,17 +74,32 @@ struct Line {
 
 const Line Line::kEmpty{nullptr, nullptr, 0, 0.0, 0};
 
-inline static Grammar* create_grammar(Config* config) {
-  if (auto* grammar = Grammar::Require("grammar")) {
-    return grammar->Create(config);
+Poet::Poet(const Language* language,
+           Config* config,
+           Compare compare,
+           bool preparing_live_config)
+    : language_(language), compare_(compare) {
+  auto* factory = Grammar::Require("grammar");
+  if (!factory)
+    return;
+  string name;
+  if (config && config->GetString("grammar/language", &name) && !name.empty()) {
+    auto file = ResolveLiveGrammar(name);
+    if (!file.empty()) {
+      // Octagram 先按语言名查缓存，未命中才通过 Resolver 补上 .gram。
+      // 只给插件传入版本化绝对路径，同名模型重建后不再命中旧映射。
+      file.replace_extension();
+      grammar_config_ = std::make_unique<Config>();
+      grammar_config_->SetItem("/", config->GetMap("/"));
+      grammar_config_->SetString("grammar/language",
+                                 file.to_utf8_string().c_str());
+      config = grammar_config_.get();
+    }
   }
-  return nullptr;
+  grammar_.reset(factory->Create(config));
+  if (preparing_live_config && grammar_config_ && !grammar_)
+    throw std::runtime_error("语言模型工厂无法加载 " + name);
 }
-
-Poet::Poet(const Language* language, Config* config, Compare compare)
-    : language_(language),
-      grammar_(create_grammar(config)),
-      compare_(compare) {}
 
 Poet::~Poet() = default;
 

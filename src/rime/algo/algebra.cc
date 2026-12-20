@@ -106,6 +106,10 @@ bool Projection::Apply(string* value) {
 }
 
 bool Projection::Apply(Script* value) {
+  return Apply(value, false);
+}
+
+bool Projection::Apply(Script* value, bool throw_on_error) {
   if (!value || value->empty())
     return false;
   bool modified = false;
@@ -120,6 +124,8 @@ bool Projection::Apply(Script* value) {
       try {
         applied = x->Apply(&s);
       } catch (std::runtime_error& e) {
+        if (throw_on_error)
+          throw;
         LOG(ERROR) << "Error applying calculation: " << e.what();
         return false;
       }

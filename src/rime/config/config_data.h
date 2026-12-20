@@ -25,7 +25,11 @@ class ConfigData {
   bool LoadFromStream(std::istream& stream);
   bool SaveToStream(std::ostream& stream) const;
   bool LoadFromFile(const path& file_path, ConfigCompiler* compiler);
+  bool LoadFromFile(const path& file_path,
+                    ConfigCompiler* compiler,
+                    string* checksum);
   bool SaveToFile(const path& file_path);
+  bool SaveToFileAtomic(const path& file_path, bool durable = false);
   bool TraverseWrite(const string& path, an<ConfigItem> item);
   an<ConfigItem> Traverse(const string& path) const;
 

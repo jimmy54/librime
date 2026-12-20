@@ -11,10 +11,12 @@ target_link_libraries(sample_console
   ${rime_levers_library})
 rime_setup_executable(sample_console ${sample_tools_output_dir})
 
+# 示例和普通控制台各自使用一套源文件和动态缓存。
+set(sample_data_dir "${sample_tools_output_dir}/sample-data")
 set(sample_tools_data_files
   "${CMAKE_CURRENT_SOURCE_DIR}/default.yaml"
   "${CMAKE_CURRENT_SOURCE_DIR}/sample.schema.yaml")
 add_custom_target(sample_tools_data ALL
-  COMMAND ${CMAKE_COMMAND} -E make_directory "${sample_tools_output_dir}"
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${sample_tools_data_files} "${sample_tools_output_dir}")
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${sample_data_dir}"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${sample_tools_data_files} "${sample_data_dir}")
 add_dependencies(sample_console sample_tools_data)

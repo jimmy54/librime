@@ -24,6 +24,7 @@ std::ostream& operator<<(std::ostream& stream, const Dependency& dependency) {
 }
 
 struct ConfigDependencyGraph {
+  string error;
   map<string, of<ConfigResource>> resources;
   vector<of<ConfigItemRef>> node_stack;
   vector<string> key_stack;
@@ -89,6 +90,7 @@ bool PatchReference::Resolve(ConfigCompiler* compiler) {
   }
   if (!Is<ConfigMap>(item)) {
     LOG(ERROR) << "invalid patch at " << reference;
+    compiler->ReportError(reference.repr() + " 指向的补丁应为映射");
     return false;
   }
   PatchLiteral patch{As<ConfigMap>(item)};
@@ -335,6 +337,16 @@ ConfigCompiler::ConfigCompiler(ResourceResolver* resource_resolver,
 
 ConfigCompiler::~ConfigCompiler() = default;
 
+void ConfigCompiler::ReportError(string message) {
+  // 保留最内层错误，避免上层的可选引用或链接失败掩盖具体原因。
+  if (graph_->error.empty())
+    graph_->error = std::move(message);
+}
+
+const string& ConfigCompiler::error() const {
+  return graph_->error;
+}
+
 Reference ConfigCompiler::CreateReference(const string& qualified_path) {
   auto end = qualified_path.find_last_of("?");
   bool optional = end != string::npos;
@@ -381,19 +393,25 @@ void ConfigCompiler::EnumerateResources(
 
 an<ConfigResource> ConfigCompiler::GetCompiledResource(
     const string& resource_id) const {
-  return graph_->resources[resource_id];
+  auto found = graph_->resources.find(resource_id);
+  return found == graph_->resources.end() ? nullptr : found->second;
 }
 
 an<ConfigResource> ConfigCompiler::Compile(const string& file_name) {
   auto resource_id = resource_resolver_->ToResourceId(file_name);
   auto resource = New<ConfigResource>(resource_id, New<ConfigData>());
   graph_->resources[resource_id] = resource;
+  resource->source_path = resource_resolver_->ResolvePath(resource_id);
+  const auto depth = graph_->node_stack.size();
   Push(resource);
-  resource->loaded = resource->data->LoadFromFile(
-      resource_resolver_->ResolvePath(resource_id), this);
-  Pop();
-  if (plugin_)
-    plugin_->ReviewCompileOutput(this, resource);
+  resource->loaded = resource->data->LoadFromFile(resource->source_path, this,
+                                                  &resource->checksum);
+  // YAML 转换可能在嵌套节点中断，恢复进入此资源之前的栈。
+  while (graph_->node_stack.size() > depth)
+    Pop();
+  if (resource->loaded && plugin_ &&
+      !plugin_->ReviewCompileOutput(this, resource))
+    ReportError("配置编译插件失败 " + resource_id);
   return resource;
 }
 
@@ -480,16 +498,13 @@ static an<ConfigItem> ResolveReference(ConfigCompiler* compiler,
   if (!resource) {
     DLOG(INFO) << "resource not loaded, compiling: " << reference.resource_id;
     resource = compiler->Compile(reference.resource_id);
-    if (!resource->loaded) {
-      if (reference.optional) {
-        LOG(INFO) << "optional resource not loaded: " << reference.resource_id;
-      } else {
-        LOG(ERROR) << "resource could not be loaded: " << reference.resource_id;
-      }
-      return nullptr;
-    }
   }
-  return GetResolvedItem(compiler, resource, reference.local_path);
+  auto item = resource->loaded
+                  ? GetResolvedItem(compiler, resource, reference.local_path)
+                  : nullptr;
+  if (!item && !reference.optional)
+    compiler->ReportError("无法解析引用 " + reference.repr());
+  return item;
 }
 
 // Includes contents of nodes at specified paths.
@@ -546,13 +561,14 @@ static bool ParsePatch(ConfigCompiler* compiler, const an<ConfigItem>& item) {
 
 bool ConfigCompiler::Parse(const string& key, const an<ConfigItem>& item) {
   DLOG(INFO) << "ConfigCompiler::Parse(" << key << ")";
-  if (key == INCLUDE_DIRECTIVE) {
-    return ParseInclude(this, item);
-  }
-  if (key == PATCH_DIRECTIVE) {
-    return ParseList(ParsePatch, this, item);
-  }
-  return false;
+  if (key != INCLUDE_DIRECTIVE && key != PATCH_DIRECTIVE)
+    return false;
+  bool valid = key == INCLUDE_DIRECTIVE ? ParseInclude(this, item)
+                                        : ParseList(ParsePatch, this, item);
+  if (!valid)
+    ReportError(ConfigData::JoinPath(graph_->key_stack) + " 的 " + key +
+                " 指令无效");
+  return true;
 }
 
 bool ConfigCompiler::Link(an<ConfigResource> target) {
@@ -562,8 +578,13 @@ bool ConfigCompiler::Link(an<ConfigResource> target) {
     LOG(ERROR) << "resource not found: " << target->resource_id;
     return false;
   }
-  return ResolveDependencies(found->first + ":") &&
-         (plugin_ ? plugin_->ReviewLinkOutput(this, target) : true);
+  if (!target->loaded || !error().empty())
+    return false;
+  if (!ResolveDependencies(found->first + ":") || !error().empty())
+    return false;
+  if (plugin_ && !plugin_->ReviewLinkOutput(this, target))
+    return false;
+  return error().empty();
 }
 
 static bool HasCircularDependencies(ConfigDependencyGraph* graph,
@@ -591,6 +612,8 @@ bool ConfigCompiler::ResolveDependencies(const string& path) {
   for (auto iter = deps.begin(); iter != deps.end();) {
     if (!(*iter)->Resolve(this)) {
       LOG(ERROR) << "unresolved dependency: " << **iter;
+      ReportError(path + " 无法解析依赖 " + (*iter)->repr());
+      graph_->resolve_chain.pop_back();
       return false;
     }
     LOG(INFO) << "resolved: " << **iter;

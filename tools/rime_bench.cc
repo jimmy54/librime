@@ -453,6 +453,8 @@ int main(int argc, char** argv) {
   traits.shared_data_dir = opts.shared_dir.c_str();
   traits.user_data_dir = opts.user_dir.c_str();
   traits.app_name = "rime.bench";
+  // 单独计量显式部署，--no-maintenance 也不能在后台启动编译。
+  traits.enable_live_config = RIME_LIVE_CONFIG_DISABLED;
   rime->setup(&traits);
   rime->initialize(&traits);
 

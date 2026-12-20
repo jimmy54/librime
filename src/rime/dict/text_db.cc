@@ -206,7 +206,10 @@ bool TextDb::LoadFromFile(const path& file) {
   DbSink sink(this);
   int entries = 0;
   try {
-    entries = reader >> sink;
+    // 试开时若跳过损坏行，后续学习会把不完整的内容写回原文件。
+    entries = reader.Read(&sink, opening_for_live_config());
+    if (entries < 0)
+      return false;
   } catch (std::exception& ex) {
     LOG(ERROR) << ex.what();
     return false;

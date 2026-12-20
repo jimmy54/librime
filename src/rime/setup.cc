@@ -57,6 +57,14 @@ RIME_DLL void LoadModules(const char* module_names[]) {
 RIME_DLL void SetupDeployer(RimeTraits* traits) {
   if (!traits)
     return;
+  // 旧调用方的结构体到 staging_dir 为止。只在完整的 32 位字段存在时
+  // 接受显式关闭，不能按首字节的可用性读取尾部或把零初始化当成关闭。
+  constexpr int mode_size = offsetof(RimeTraits, enable_live_config) +
+                            sizeof(traits->enable_live_config) -
+                            sizeof(traits->data_size);
+  Service::instance().EnableLiveConfig(traits->data_size < mode_size ||
+                                       traits->enable_live_config !=
+                                           RIME_LIVE_CONFIG_DISABLED);
   Deployer& deployer(Service::instance().deployer());
   if (RIME_PROVIDED(traits, shared_data_dir))
     deployer.shared_data_dir = path(traits->shared_data_dir);

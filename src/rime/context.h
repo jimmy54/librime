@@ -96,6 +96,8 @@ class RIME_DLL Context {
     return property_update_notifier_;
   }
   KeyEventNotifier& unhandled_key_notifier() { return unhandled_key_notifier_; }
+  // 替换引擎前查询组件。尚有未处理输入或可撤销事务时只将许可置为 false。
+  signal<void(bool*)>& reload_guard() { return reload_guard_; }
 
  private:
   string GetSoftCursor() const;
@@ -115,6 +117,7 @@ class RIME_DLL Context {
   OptionUpdateNotifier option_update_notifier_;
   PropertyUpdateNotifier property_update_notifier_;
   KeyEventNotifier unhandled_key_notifier_;
+  signal<void(bool*)> reload_guard_;
 };
 
 }  // namespace rime

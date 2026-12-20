@@ -22,11 +22,12 @@ struct ChordKeyEvent {
   operator bool() const { return keycode != 0; }
 };
 
-class StreamingChordProcessor : public Processor {
+class StreamingChordProcessor : public Processor, public PendingKeyProcessor {
  public:
   StreamingChordProcessor(const Ticket& ticket);
 
   ProcessResult ProcessKeyEvent(const KeyEvent& key_event) override;
+  void CancelPendingKeys() override;
 
  protected:
   bool IsInitial(char32_t key) const;
@@ -80,6 +81,8 @@ class StreamingChordProcessor : public Processor {
 
   // 防遞歸標記
   bool is_replaying_ = false;
+  boost::signals2::scoped_connection reload_connection_;
+  boost::signals2::scoped_connection abort_connection_;
 };
 
 }  // namespace rime

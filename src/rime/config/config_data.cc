@@ -2,12 +2,24 @@
 // Copyright RIME Developers
 // Distributed under the BSD License
 //
+#include <array>
 #include <cctype>
+#include <cerrno>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 
+#include <fcntl.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 #include <boost/algorithm/string.hpp>
+#include <boost/crc.hpp>
+#include <boost/uuid/uuid_generators.hpp>
+#include <boost/uuid/uuid_io.hpp>
 
 #include <filesystem>
 
@@ -16,6 +28,7 @@
 #include <rime/config/config_compiler.h>
 #include <rime/config/config_cow_ref.h>
 #include <rime/config/config_data.h>
+#include <rime/config/config_source.h>
 #include <rime/config/config_types.h>
 
 namespace rime {
@@ -57,6 +70,8 @@ bool ConfigData::SaveToStream(std::ostream& stream) const {
   try {
     YAML::Emitter emitter(stream);
     EmitYaml(root, &emitter, 0);
+    if (!emitter.good() || !stream.good())
+      return false;
   } catch (YAML::Exception& e) {
     LOG(ERROR) << "Error emitting YAML: " << e.what();
     return false;
@@ -64,39 +79,152 @@ bool ConfigData::SaveToStream(std::ostream& stream) const {
   return true;
 }
 
+// 摘要与 YAML 解析必须使用同一批字节，防止编辑器在两次打开之间替换文件。
+static string ReadConfigSource(const path& file_path, string* bytes) {
+  std::error_code ec;
+  const auto status = std::filesystem::status(file_path, ec);
+  if (status.type() == std::filesystem::file_type::not_found ||
+      ec == std::errc::no_such_file_or_directory)
+    return "missing";
+  if (ec || !std::filesystem::is_regular_file(status))
+    return {};
+  std::ifstream in(file_path.c_str(), std::ios::binary);
+  if (!in)
+    return {};
+  boost::crc_32_type crc(0);
+  std::array<char, 16384> buffer;
+  while (in) {
+    in.read(buffer.data(), buffer.size());
+    const auto count = static_cast<size_t>(in.gcount());
+    crc.process_bytes(buffer.data(), count);
+    if (bytes)
+      bytes->append(buffer.data(), count);
+  }
+  return in.eof() && !in.bad() ? std::to_string(crc.checksum()) : string();
+}
+
+string ConfigSourceChecksum(const path& file_path) {
+  return ReadConfigSource(file_path, nullptr);
+}
+
 bool ConfigData::LoadFromFile(const path& file_path, ConfigCompiler* compiler) {
+  return LoadFromFile(file_path, compiler, nullptr);
+}
+
+bool ConfigData::LoadFromFile(const path& file_path,
+                              ConfigCompiler* compiler,
+                              string* checksum) {
   // update status
   file_path_ = file_path;
   modified_ = false;
   root.reset();
-  if (!std::filesystem::exists(file_path)) {
+  string bytes;
+  if (checksum) {
+    *checksum = ReadConfigSource(file_path, &bytes);
+    if (*checksum == "missing")
+      return false;
+    if (checksum->empty()) {
+      if (compiler)
+        compiler->ReportError("无法读取配置 " + file_path.to_utf8_string());
+      return false;
+    }
+  } else if (!std::filesystem::exists(file_path)) {
     if (!boost::ends_with(file_path.to_utf8_string(), ".custom.yaml"))
       LOG(WARNING) << "nonexistent config file '" << file_path << "'.";
     return false;
   }
   LOG(INFO) << "loading config file '" << file_path << "'.";
   try {
-    YAML::Node doc = YAML::LoadFile(file_path.string());
+    YAML::Node doc =
+        checksum ? YAML::Load(bytes) : YAML::LoadFile(file_path.string());
     root = ConvertFromYaml(doc, compiler);
   } catch (YAML::Exception& e) {
     LOG(ERROR) << "Error parsing YAML \"" << file_path << "\" : " << e.what();
+    if (compiler)
+      compiler->ReportError("解析 YAML 失败 " + file_path.to_utf8_string() +
+                            " " + e.what());
     return false;
   }
   return true;
 }
 
+static bool WriteConfigFile(const ConfigData& data, const path& file_path) {
+  if (file_path.empty())
+    return false;
+  LOG(INFO) << "saving config file '" << file_path << "'.";
+  std::ofstream out(file_path.c_str());
+  if (!data.SaveToStream(out))
+    return false;
+  out.close();
+  return out.good();
+}
+
 bool ConfigData::SaveToFile(const path& file_path) {
-  // update status
   file_path_ = file_path;
   modified_ = false;
-  if (file_path.empty()) {
-    // not really saving
-    return false;
+  return WriteConfigFile(*this, file_path);
+}
+
+bool SyncLivePath(const path& file, bool directory) {
+#ifdef _WIN32
+  if (directory) {
+    // Windows CRT 无法打开目录执行 _commit。
+    std::error_code ec;
+    return std::filesystem::is_directory(file, ec);
   }
-  LOG(INFO) << "saving config file '" << file_path << "'.";
-  // dump tree
-  std::ofstream out(file_path.c_str());
-  return SaveToStream(out);
+  const int fd = _wopen(file.c_str(), _O_WRONLY | _O_BINARY | _O_NOINHERIT);
+  if (fd < 0)
+    return false;
+  const bool synced = _commit(fd) == 0;
+  return _close(fd) == 0 && synced;
+#else
+  int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+  flags |= O_CLOEXEC;
+#endif
+#ifdef O_DIRECTORY
+  if (directory)
+    flags |= O_DIRECTORY;
+#endif
+  int fd;
+  do {
+    fd = ::open(file.c_str(), flags);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0)
+    return false;
+  int result;
+  do {
+    result = ::fsync(fd);
+  } while (result < 0 && errno == EINTR);
+  const bool synced =
+      result == 0 || (directory && (errno == EINVAL || errno == ENOTSUP));
+  return ::close(fd) == 0 && synced;
+#endif
+}
+
+bool ConfigData::SaveToFileAtomic(const path& file_path, bool durable) {
+  if (file_path.empty())
+    return false;
+  // 同目录替换成功后才更新状态，避免失败时丢失旧产物或保存到临时路径。
+  const path parent = file_path.parent_path();
+  const path temporary =
+      parent /
+      (boost::uuids::to_string(boost::uuids::random_generator()()) + ".tmp");
+  std::error_code ec;
+  if (WriteConfigFile(*this, temporary) &&
+      (!durable || SyncLivePath(temporary))) {
+    std::filesystem::rename(temporary, file_path, ec);
+    if (!ec) {
+      file_path_ = file_path;
+      modified_ = false;
+      // 替换已生效。此时返回失败会导致内存版本和可见的清单不一致。
+      if (durable && !SyncLivePath(parent.empty() ? path(".") : parent, true))
+        LOG(WARNING) << "无法同步配置所在目录 " << file_path;
+      return true;
+    }
+  }
+  std::filesystem::remove(temporary, ec);
+  return false;
 }
 
 bool ConfigData::IsListItemReference(const string& key) {
@@ -252,21 +380,35 @@ an<ConfigItem> ConfigData::Traverse(const string& node_path) const {
   return p;
 }
 
-an<ConfigItem> ConvertFromYaml(const YAML::Node& node,
-                               ConfigCompiler* compiler) {
+namespace {
+
+struct YamlAncestor {
+  const YAML::Node& node;
+  const YamlAncestor* parent;
+};
+
+an<ConfigItem> ConvertYamlNode(const YAML::Node& node,
+                               ConfigCompiler* compiler,
+                               const YamlAncestor* parent) {
   if (YAML::NodeType::Null == node.Type()) {
     return nullptr;
   }
   if (YAML::NodeType::Scalar == node.Type()) {
     return New<ConfigValue>(node.as<string>());
   }
+  // YAML 别名允许共享子树。仅回到当前祖先节点时才形成递归，不能展开为配置树。
+  for (auto ancestor = parent; ancestor; ancestor = ancestor->parent) {
+    if (node.is(ancestor->node))
+      throw YAML::RepresentationException(node.Mark(), "YAML 别名循环引用");
+  }
+  const YamlAncestor current{node, parent};
   if (YAML::NodeType::Sequence == node.Type()) {
     auto config_list = New<ConfigList>();
     for (auto&& it : node) {
       if (compiler) {
         compiler->Push(config_list, config_list->size());
       }
-      config_list->Append(ConvertFromYaml(it, compiler));
+      config_list->Append(ConvertYamlNode(it, compiler, &current));
       if (compiler) {
         compiler->Pop();
       }
@@ -279,7 +421,7 @@ an<ConfigItem> ConvertFromYaml(const YAML::Node& node,
       if (compiler) {
         compiler->Push(config_map, key);
       }
-      auto value = ConvertFromYaml(it->second, compiler);
+      auto value = ConvertYamlNode(it->second, compiler, &current);
       if (compiler) {
         compiler->Pop();
       }
@@ -290,6 +432,13 @@ an<ConfigItem> ConvertFromYaml(const YAML::Node& node,
     return config_map;
   }
   return nullptr;
+}
+
+}  // namespace
+
+an<ConfigItem> ConvertFromYaml(const YAML::Node& node,
+                               ConfigCompiler* compiler) {
+  return ConvertYamlNode(node, compiler, nullptr);
 }
 
 void EmitScalar(const string& str_value, YAML::Emitter* emitter) {

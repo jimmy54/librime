@@ -5,10 +5,13 @@
 // 2011-11-27 GONG Chen <chen.sst@gmail.com>
 //
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 
+#include <utf8.h>
 #include <boost/algorithm/string.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
 
@@ -16,6 +19,7 @@
 #include <rime/dict/dict_settings.h>
 #include <rime/dict/entry_collector.h>
 #include <rime/dict/preset_vocabulary.h>
+#include <rime/resource.h>
 
 namespace rime {
 
@@ -91,6 +95,20 @@ EntryCollector::EntryCollector(Syllabary&& fixed_syllabary)
 
 EntryCollector::~EntryCollector() = default;
 
+void EntryCollector::CheckCancelled() const {
+  if (cancelled_ && cancelled_())
+    throw std::runtime_error("动态词典编译已取消");
+}
+
+void EntryCollector::ConfigureIsolated(DictSettings* settings,
+                                       ResourceResolver* source,
+                                       const function<bool()>& cancelled) {
+  source_ = source;
+  cancelled_ = cancelled;
+  CheckCancelled();
+  Configure(settings);
+}
+
 void EntryCollector::Configure(DictSettings* settings) {
   if (settings->use_preset_vocabulary()) {
     LoadPresetVocabulary(settings);
@@ -101,7 +119,9 @@ void EntryCollector::Configure(DictSettings* settings) {
   } else {
     encoder = std::make_unique<ScriptEncoder>(this);
   }
-  encoder->LoadSettings(settings);
+  if (!encoder->LoadSettings(settings) && source_ &&
+      settings->use_rule_based_encoder())
+    throw std::runtime_error("词典造词规则无效 " + settings->dict_name());
 }
 
 void EntryCollector::Collect(const vector<path>& dict_files) {
@@ -114,7 +134,14 @@ void EntryCollector::Collect(const vector<path>& dict_files) {
 void EntryCollector::LoadPresetVocabulary(DictSettings* settings) {
   auto vocabulary = settings->vocabulary();
   LOG(INFO) << "loading preset vocabulary: " << vocabulary;
-  preset_vocabulary = std::make_unique<PresetVocabulary>(vocabulary);
+  if (source_) {
+    const auto file = source_->ResolvePath(vocabulary + ".txt");
+    preset_vocabulary = std::make_unique<PresetVocabulary>(vocabulary, file);
+    if (!preset_vocabulary->loaded())
+      throw std::runtime_error("无法读取预设词汇 " + file.to_utf8_string());
+  } else {
+    preset_vocabulary = std::make_unique<PresetVocabulary>(vocabulary);
+  }
   if (preset_vocabulary) {
     if (settings->max_phrase_length() > 0)
       preset_vocabulary->set_max_phrase_length(settings->max_phrase_length());
@@ -131,6 +158,8 @@ void EntryCollector::Collect(const path& dict_file) {
   std::ifstream fin(dict_file.c_str());
   DictSettings settings;
   if (!settings.LoadDictHeader(fin)) {
+    if (source_)
+      throw std::runtime_error("词典头部无效 " + current_dict_file);
     LOG(ERROR) << "missing dict settings.";
     return;
   }
@@ -140,6 +169,8 @@ void EntryCollector::Collect(const path& dict_file) {
   int weight_column = settings.GetColumnIndex("weight");
   int stem_column = settings.GetColumnIndex("stem");
   if (text_column == -1) {
+    if (source_)
+      throw std::runtime_error("词典缺少 text 列 " + current_dict_file);
     LOG(ERROR) << "missing text column definition in file: " << dict_file
                << ".";
     return;
@@ -149,6 +180,8 @@ void EntryCollector::Collect(const path& dict_file) {
   while (getline(fin, line)) {
     boost::algorithm::trim_right(line);
     line_number++;
+    if (line_number % 4096 == 0)
+      CheckCancelled();
     // skip empty lines and comments
     if (line.empty())
       continue;
@@ -160,9 +193,14 @@ void EntryCollector::Collect(const path& dict_file) {
       continue;
     }
     // read a dict entry
+    if (source_ && (line.find('\0') != string::npos ||
+                    !utf8::is_valid(line.begin(), line.end())))
+      throw std::runtime_error("词典编码无效 " + current_dict_file);
     DictRow row = ParseDictRow(line, text_column, code_column, weight_column,
                                stem_column);
     if (row.num_columns <= text_column || row.text.empty()) {
+      if (source_)
+        throw std::runtime_error("缺少词条文本 " + current_dict_file);
       LOG(WARNING) << "Missing entry text at #" << num_entries
                    << ", line: " << line_number
                    << " of file: " << current_dict_file << ".";
@@ -182,6 +220,8 @@ void EntryCollector::Collect(const path& dict_file) {
       stems[string(row.text)].insert(string(row.stem));
     }
   }
+  if (source_ && (fin.bad() || !fin.eof()))
+    throw std::runtime_error("读取词典失败 " + current_dict_file);
   fin.close();
   LOG(INFO) << "Pass 1: total " << num_entries << " entries collected.";
   LOG(INFO) << "num unique syllables: " << syllabary.size();
@@ -191,9 +231,13 @@ void EntryCollector::Collect(const path& dict_file) {
 void EntryCollector::Finish() {
   DeduplicateEntries();
   while (!encode_queue.empty()) {
+    if (encode_queue.size() % 4096 == 0)
+      CheckCancelled();
     const auto& phrase(encode_queue.front().first);
     const auto& weight_str(encode_queue.front().second);
     if (!encoder->EncodePhrase(phrase, weight_str)) {
+      if (source_)
+        throw std::runtime_error("词条无法编码 " + phrase);
       LOG(ERROR) << "Encode failure: '" << phrase << "'.";
     }
     encode_queue.pop();
@@ -203,7 +247,10 @@ void EntryCollector::Finish() {
     preset_vocabulary->Reset();
     string phrase;
     string weight_str;
+    size_t count = 0;
     while (preset_vocabulary->GetNextEntry(&phrase, &weight_str)) {
+      if (++count % 4096 == 0)
+        CheckCancelled();
       if (collection.find(phrase) != collection.end())
         continue;
       if (!encoder->EncodePhrase(phrase, weight_str)) {
@@ -242,9 +289,15 @@ void EntryCollector::CreateEntryImpl(std::string_view word,
   if (scaled) {
     double percentage = 100.0;
     try {
-      percentage =
-          std::stod(string(weight_str.substr(0, weight_str.length() - 1)));
+      size_t used = 0;
+      percentage = std::stod(
+          string(weight_str.substr(0, weight_str.length() - 1)), &used);
+      if (source_ &&
+          (used + 1 != weight_str.size() || !std::isfinite(percentage)))
+        throw std::invalid_argument("percentage");
     } catch (...) {
+      if (source_)
+        throw std::runtime_error("词条权重无效 " + current_dict_file);
       LOG(WARNING) << "invalid entry definition at #" << num_entries
                    << ", line: " << line_number
                    << " of file: " << current_dict_file << ".";
@@ -253,8 +306,13 @@ void EntryCollector::CreateEntryImpl(std::string_view word,
     e.weight *= percentage / 100.0;
   } else if (!weight_str.empty()) {  // absolute weight
     try {
-      e.weight = std::stod(string(weight_str));
+      size_t used = 0;
+      e.weight = std::stod(string(weight_str), &used);
+      if (source_ && (used != weight_str.size() || !std::isfinite(e.weight)))
+        throw std::invalid_argument("weight");
     } catch (...) {
+      if (source_)
+        throw std::runtime_error("词条权重无效 " + current_dict_file);
       LOG(WARNING) << "invalid entry definition at #" << num_entries
                    << ", line: " << line_number
                    << " of file: " << current_dict_file << ".";
@@ -273,12 +331,16 @@ void EntryCollector::CreateEntryImpl(std::string_view word,
       if (build_syllabary) {
         syllabary.insert(syllable);
       } else {
+        if (source_)
+          throw std::runtime_error("扩展词典引用了不存在的音节 " + syllable);
         LOG(ERROR) << "dropping entry '" << e.text
                    << "' with invalid syllable: " << s;
         return;
       }
     }
   }
+  if (source_ && num_syllables == 0)
+    throw std::runtime_error("词条编码为空 " + current_dict_file);
   // Keep an already-built word map up to date; entries added while encoding
   // preset phrases must remain visible to subsequent TranslateWord() calls.
   if (words_built_ && num_syllables == 1 &&

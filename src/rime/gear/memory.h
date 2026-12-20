@@ -65,6 +65,7 @@ class Memory {
   connection commit_connection_;
   connection delete_connection_;
   connection unhandled_key_connection_;
+  connection reload_connection_;
 };
 
 }  // namespace rime

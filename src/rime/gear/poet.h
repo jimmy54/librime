@@ -33,7 +33,8 @@ class Poet {
 
   Poet(const Language* language,
        Config* config,
-       Compare compare = CompareWeight);
+       Compare compare = CompareWeight,
+       bool preparing_live_config = false);
   ~Poet();
 
   an<Sentence> MakeSentence(const WordGraph& graph,
@@ -68,6 +69,8 @@ class Poet {
                                         const string& preceding_text);
 
   const Language* language_;
+  // 工厂允许保留配置指针，副本必须晚于模型销毁。
+  the<Config> grammar_config_;
   the<Grammar> grammar_;
   Compare compare_;
 };

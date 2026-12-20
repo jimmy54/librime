@@ -16,7 +16,9 @@ struct VocabularyDb;
 class PresetVocabulary {
  public:
   explicit PresetVocabulary(const string& vocabulary);
+  PresetVocabulary(const string& vocabulary, const path& file);
   ~PresetVocabulary();
+  bool loaded() const;
 
   // random access
   bool GetWeightForEntry(const string& key, double* weight);
